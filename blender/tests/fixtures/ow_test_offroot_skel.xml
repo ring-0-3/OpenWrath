@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Finding 0036 gate skeleton: a NON-identity off-root bone (translation AND a 90-deg
+       rotation about Z), so a sub-object assembled onto it leaves model space entirely and
+       the double-transform bug is unmissable. -->
+  <W3DHierarchy id="ow_test_offroot_skel">
+    <Pivot Name="root" Parent="-1">
+      <Translation X="0.0" Y="0.0" Z="0.0" />
+      <Rotation X="0.0" Y="0.0" Z="0.0" W="1.0" />
+    </Pivot>
+    <Pivot Name="joint" Parent="0">
+      <Translation X="3.0" Y="5.0" Z="7.0" />
+      <Rotation X="0.0" Y="0.0" Z="0.7071067811865476" W="0.7071067811865476" />
+    </Pivot>
+  </W3DHierarchy>
+</AssetDeclaration>

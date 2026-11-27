@@ -63,6 +63,30 @@ def _xdg_data_dir() -> Path:
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
     return base / "openwrath"
 
+
+def default_projects_dir() -> Path:
+    """Platform-correct DEFAULT dir for mod SOURCE projects (overridable via config `projects_dir`).
+
+    VISIBLE in the user's home so projects are discoverable + back-up-able — deliberately NOT hidden
+    under .config/.local/.cache. Mirrors _xdg_data_dir()'s env→home resolution SHAPE, but not its
+    (hidden) location: the user's authored work product should be where they can see it.
+      * native Windows → %USERPROFILE%\\Documents\\OpenWrath\\projects (beside where KW keeps Mods)
+      * Linux / macOS / WSL → ~/OpenWrath/projects
+    Under WSL a SOURCE project is authored Linux-side — only the built OUTPUT crosses to the Windows
+    Mods dir (via `mods_dir`), so source stays in the Linux home, never a Windows path (Decision 3)."""
+    if sys.platform.startswith("win") and not is_wsl():
+        base = Path(os.environ.get("USERPROFILE") or Path.home())
+        return base / "Documents" / "OpenWrath" / "projects"
+    return Path.home() / "OpenWrath" / "projects"
+
+
+def projects_dir(cfg: dict) -> Path:
+    """Resolve the mod-projects root the config declares, else the platform default. The single
+    consume point for `mod new` (and, later, the Blender project-picker) — so a config written before
+    `projects_dir` existed still resolves a sensible default at read time (back-compat)."""
+    val = (cfg or {}).get("projects_dir")
+    return Path(val).expanduser() if val else default_projects_dir()
+
 # Keys we resolve, with a human description. Discovered keys are auto-filled by `detect`;
 # "byo" (bring-your-own) keys are things only the user can point us at (their SDK, etc.).
 SCHEMA = [
@@ -72,6 +96,7 @@ SCHEMA = [
     ("mods_dir",       "auto", "Where mods are installed (Wine Documents/.../Mods)"),
     ("install_skudef", "auto", "Active master SkuDef the launcher reads"),
     ("openwrath",      "auto", "OpenWrath toolchain dir (this repo; holds Debug/)"),
+    ("projects_dir",   "managed", "Where new mod source projects are created (default: ~/OpenWrath/projects)"),
     ("sdk",            "byo",  "Kane's Wrath XML SDK (KanesWrathXMLFiles) — you provide"),
     ("base_manifests", "byo",  "SDK 'Game Files/Manifest' dir (global/static manifests)"),
     ("schema",         "byo",  "CnC3Types.xsd schema"),
@@ -258,6 +283,7 @@ def cmd_detect(_args) -> int:
         found["mods_dir"] = str(mods)
     if install and (sku := find_install_skudef(install)): found["install_skudef"] = str(sku)
     found["openwrath"] = str(repo)
+    found.setdefault("projects_dir", str(default_projects_dir()))   # computed default; user override preserved
     for k, v in probe_byo(repo).items():
         found.setdefault(k, v)
 
@@ -445,19 +471,43 @@ def _error_lines(text: str) -> list[str]:
     Benign-only output → []. Reused by _compiler_error (reporting) and _check_sources (per-issue
     enumeration) so the two never drift. Note dangling refs are emitted by the compiler as *Warning:*
     lines (TraceWarning, AssetDeclarationDocument), so they are intentionally NOT captured here —
-    _check_sources classifies those separately with scope-driven severity (finding 0015)."""
+    _check_sources classifies those separately with scope-driven severity (finding 0015).
+
+    One diagnostic spans MULTIPLE lines: an XSD-validation failure prints a `Critical: XML validation
+    error encountered in '<file>':` HEADER, then the actual cause ("…has incomplete content. List of
+    possible elements expected: 'Nrm'…") on the following INDENTED, un-timestamped lines. The header
+    alone is useless — the user can't see WHAT was wrong — so for that one case we fold the indented
+    detail into the message (finding 0033). The fold is scoped to the validation header on purpose: a
+    framework exception is likewise followed by indented lines (its stack trace), and those must stay
+    OUT of the message (the cause is the exception line itself)."""
+    lines = text.splitlines()
     out: list[str] = []
-    for raw in text.splitlines():
-        line = _strip_ts(raw)
+    i = 0
+    while i < len(lines):
+        line = _strip_ts(lines[i])
         m = re.match(r"(?:Critical|Error): (.+)", line)
         if m:
             msg = m.group(1).strip()
         elif re.match(r"(?:Unhandled [Ee]xception|[A-Za-z_][\w.]*Exception):", line):
             msg = line
         else:
+            i += 1
             continue
+        i += 1
         if any(b in msg for b in _BENIGN_DIAG):
             continue
+        # Fold the indented detail of an XSD-validation block (and ONLY that) into its header.
+        if msg.startswith("XML validation error encountered"):
+            detail: list[str] = []
+            while i < len(lines) and len(detail) < 4:
+                cont = lines[i]
+                if cont.strip() and cont[:1].isspace() and not _TS_RE.match(cont):
+                    detail.append(cont.strip())
+                    i += 1
+                else:
+                    break
+            if detail:
+                msg = msg + " " + " ".join(detail)
         out.append(msg)
     return out
 
@@ -721,8 +771,18 @@ def _type_drift(cfg: dict, tag: str, target: str, stream: str):
 
 
 def cmd_mod_new(args) -> int:
-    """Scaffold a new mod project: a mod.toml + an empty src/ dir."""
-    proj = Path(args.project).resolve()
+    """Scaffold a new mod project: a mod.toml + an empty src/ dir.
+
+    An explicit path is honored verbatim (override preserved); with NO path the project is created
+    under the standard `projects_dir` as `<projects_dir>/<name>`, so projects live in one
+    discoverable place (needs --name to know the leaf dir)."""
+    if args.project:
+        proj = Path(args.project).resolve()
+    else:
+        if not args.name:
+            sys.exit("error: `mod new` needs either a project path or --name "
+                     "(with no path, the project is created as <projects_dir>/<name>).")
+        proj = (projects_dir(read_config()) / args.name).resolve()
     if (proj / "mod.toml").exists():
         sys.exit(f"error: {proj / 'mod.toml'} already exists")
     (proj / "src").mkdir(parents=True, exist_ok=True)
@@ -3064,13 +3124,14 @@ def cmd_init(args) -> int:
     if install and (sku := find_install_skudef(install)):
         found["install_skudef"] = str(sku)
     found["openwrath"] = str(repo)
+    found.setdefault("projects_dir", str(default_projects_dir()))   # computed default; user override preserved
     for k, v in probe_byo(repo).items():
         found.setdefault(k, v)
     write_config(found)                      # persist so generators can read sdk/schema/install
 
     print("auto-detected:")
     for key, kind, _desc in SCHEMA:
-        if kind != "auto":
+        if kind not in ("auto", "managed"):
             continue
         val = found.get(key, "")
         print(f"  [{'ok ' if val else '!! '}] {key:15} {val or '(not found)'}")
@@ -3909,7 +3970,8 @@ def main() -> int:
     r.add_argument("--force", action="store_true", help="revert even if the game appears to be running")
     r.set_defaults(func=cmd_mod_revert)
     n = mod.add_parser("new", parents=[common], help="scaffold a new mod project (mod.toml + src/)")
-    n.add_argument("project", help="path to create for the mod project")
+    n.add_argument("project", nargs="?",
+                   help="path to create for the mod project (default: <projects_dir>/<name>)")
     n.add_argument("--target", help="installed mod to bake into (e.g. SecondIsomer); can be set later in mod.toml")
     n.add_argument("--stream", default="static_mod", help="target stream (default: static_mod)")
     n.add_argument("--name", help="mod name (default: the project dir name)")

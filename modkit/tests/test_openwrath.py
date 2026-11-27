@@ -243,6 +243,128 @@ def test_detect_wsl_libraryfolders_translation():
         sb.close()
 
 
+# --- projects_dir: standard, overridable mod-project location ----------------------------
+# The default must be VISIBLE (in the user's home), per-OS, and overridable; `mod new` consumes it.
+# The platform (sys.platform + is_wsl + %USERPROFILE%) is MOCKED so the contract is asserted, not
+# "what this machine happens to print". Provenance = the pinned Decision-2/3 location contract.
+
+@contextlib.contextmanager
+def _platform(platform, *, wsl=False, userprofile=None):
+    """Mock exactly the OS signals default_projects_dir reads, restored on exit."""
+    saved_plat, saved_wsl = ow.sys.platform, ow.is_wsl
+    saved_up = os.environ.get("USERPROFILE")
+    ow.sys.platform = platform
+    ow.is_wsl = (lambda: True) if wsl else (lambda: False)
+    if userprofile is not None:
+        os.environ["USERPROFILE"] = userprofile
+    try:
+        yield
+    finally:
+        ow.sys.platform = saved_plat
+        ow.is_wsl = saved_wsl
+        if saved_up is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = saved_up
+
+
+def test_projects_dir_default_is_visible_per_platform():
+    """Gate 1: the default resolves to a VISIBLE per-OS home path and is NEVER hidden under
+    .config/.local/.cache. Linux/macOS/WSL -> ~/OpenWrath/projects; native Windows ->
+    %USERPROFILE%\\Documents\\OpenWrath\\projects."""
+    sb = Sandbox()
+    try:
+        with _platform("linux"):
+            assert ow.default_projects_dir() == sb.home / "OpenWrath" / "projects"
+        with _platform("darwin"):
+            assert ow.default_projects_dir() == sb.home / "OpenWrath" / "projects"
+        # WSL: a Linux platform flagged WSL still uses the Linux home (source is authored Linux-side).
+        with _platform("linux", wsl=True):
+            assert ow.default_projects_dir() == sb.home / "OpenWrath" / "projects"
+        # native Windows: under Documents, rooted at %USERPROFILE%.
+        up = str(sb.tmp / "winuser")
+        with _platform("win32", userprofile=up):
+            assert ow.default_projects_dir() == Path(up) / "Documents" / "OpenWrath" / "projects"
+        # NEVER hidden, on any platform.
+        for plat, kw in (("linux", {}), ("darwin", {}), ("linux", {"wsl": True}),
+                         ("win32", {"userprofile": str(sb.tmp / "w")})):
+            with _platform(plat, **kw):
+                s = str(ow.default_projects_dir())
+                assert "/.config" not in s and "/.local" not in s and "/.cache" not in s, s
+    finally:
+        sb.close()
+
+
+def test_mod_new_no_path_uses_projects_dir():
+    """Gate 2: `mod new` with NO path creates <projects_dir>/<name> with mod.toml + src/."""
+    sb = Sandbox()
+    try:
+        with _platform("linux"):
+            with _muted():
+                rc = ow.cmd_mod_new(argparse.Namespace(
+                    project=None, name="MyMod", target=None, stream="static_mod"))
+            assert rc == 0
+            proj = sb.home / "OpenWrath" / "projects" / "MyMod"
+            assert (proj / "mod.toml").exists(), proj
+            assert (proj / "src").is_dir()
+            import tomllib
+            spec = tomllib.loads((proj / "mod.toml").read_text())["mod"]
+            assert spec["name"] == "MyMod" and spec["stream"] == "static_mod"
+    finally:
+        sb.close()
+
+
+def test_mod_new_explicit_path_is_honored():
+    """Gate 3 (negative control): an explicit path is used verbatim — the arg is NOT hijacked by the
+    new default, so existing projects at arbitrary paths keep working."""
+    sb = Sandbox()
+    try:
+        custom = sb.tmp / "somewhere" / "Custom"
+        with _platform("linux"):
+            with _muted():
+                ow.cmd_mod_new(argparse.Namespace(
+                    project=str(custom), name=None, target=None, stream="static_mod"))
+        assert (custom / "mod.toml").exists()
+        assert not (sb.home / "OpenWrath" / "projects" / "Custom").exists()   # did NOT use the default
+    finally:
+        sb.close()
+
+
+def test_mod_new_no_path_no_name_errors_cleanly():
+    """`mod new` with neither a path nor --name has no leaf to create — a clean SystemExit, not a crash."""
+    sb = Sandbox()
+    try:
+        with _platform("linux"):
+            try:
+                with _muted():
+                    ow.cmd_mod_new(argparse.Namespace(
+                        project=None, name=None, target=None, stream="static_mod"))
+                assert False, "expected SystemExit when neither path nor --name is given"
+            except SystemExit as e:
+                assert "--name" in str(e)
+    finally:
+        sb.close()
+
+
+def test_projects_dir_backcompat_missing_key():
+    """Gate 4: a config written WITHOUT a projects_dir value (an older config) still resolves the
+    default at read time; an explicit config override wins."""
+    sb = Sandbox()
+    try:
+        with _platform("linux"):
+            # key entirely absent from the dict:
+            assert ow.projects_dir({"steam_root": "/x"}) == sb.home / "OpenWrath" / "projects"
+            # written config: the row is emitted empty (not missing), still resolves the default:
+            ow.write_config({"steam_root": "/x"})
+            cfg = ow.read_config()
+            assert cfg.get("projects_dir", "") == ""
+            assert ow.projects_dir(cfg) == sb.home / "OpenWrath" / "projects"
+            # an explicit override wins over the default:
+            assert ow.projects_dir({"projects_dir": "/my/place"}) == Path("/my/place")
+    finally:
+        sb.close()
+
+
 def test_init_non_interactive():
     sb = Sandbox()
     try:
@@ -857,6 +979,42 @@ def test_error_lines_filters_benign_and_skips_dangling_warnings():
     assert ow._error_lines(dang) == []
     # exactly one real error in the whole captured compile (the FormatException):
     assert len(ow._error_lines(out)) == 1
+
+
+def test_error_lines_folds_xsd_validation_detail():
+    """D4 (finding 0033): an XSD-validation failure prints a `Critical: XML validation error
+    encountered in '<file>':` HEADER with the real cause on the following INDENTED, un-timestamped
+    lines. _error_lines must FOLD that detail into the message, so the user sees WHAT was wrong
+    ('incomplete content … expected Nrm') instead of just the useless header. Provenance: the
+    fixture is real BinaryAssetBuilder output from compiling a W3DMesh whose triangles lacked the
+    schema-required <Nrm> (the exact 0033 blocker)."""
+    out = (FIXTURES / "compile_fail_xsd_validation.stdout.txt").read_text(encoding="utf-8")
+    lines = ow._error_lines(out)
+    joined = "\n".join(lines)
+    # the detail is surfaced, not just the header:
+    assert "incomplete content" in joined
+    assert "expected: 'Nrm'" in joined
+    # the detail rides on the SAME message as its header (one folded diagnostic, not two):
+    folded = next(l for l in lines if l.startswith("XML validation error encountered"))
+    assert "incomplete content" in folded and "expected: 'Nrm'" in folded
+    # benign Linux startup notices are still filtered out:
+    assert not any("XIncludingReader" in l for l in lines)
+    assert not any("ExpressionEvaluator" in l for l in lines)
+    # _compiler_error leads with the folded cause (the user's one legible message):
+    msg = ow._compiler_error(_FakeProc(out, ""))
+    assert "expected: 'Nrm'" in msg
+
+
+def test_error_lines_does_not_fold_exception_stack_trace():
+    """The fold is scoped to the XSD-validation header ONLY: a framework exception is also
+    followed by indented lines (its stack trace), and those must stay OUT of the message —
+    the cause is the exception line itself. Guards the D4 fold against swallowing stacks."""
+    out, _ = _load_compile_fixture()
+    lines = ow._error_lines(out)
+    assert len(lines) == 1                                   # still exactly one real error
+    assert lines[0].startswith("System.FormatException")     # the exception line, unadorned
+    assert "at System.Text.StringBuilder" not in lines[0]    # NOT the stack-trace continuation
+    assert "Tracer.cs:line" not in lines[0]
 
 
 def test_compiler_error_unstructured_falls_back_to_nonempty_tail():

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Finding 0036 gate: a RIGID sub-object (NO <BoneInfluences>). Its verts are authored
+       ORIGIN-CENTERED in the bone's own frame (X +/-1, Y +/-2, Z +/-3). Bound to the off-root
+       'joint' bone, the importer assembles them into model space; the edited export must invert
+       that placement and land them back at this origin-centered bbox, NOT in model space. -->
+  <W3DMesh id="ow_test_offroot_rigid" GeometryType="Normal">
+    <Vertices>
+      <V X="-1.0" Y="-2.0" Z="-3.0" />
+      <V X="1.0" Y="-2.0" Z="-3.0" />
+      <V X="1.0" Y="2.0" Z="-3.0" />
+      <V X="-1.0" Y="2.0" Z="-3.0" />
+      <V X="-1.0" Y="-2.0" Z="3.0" />
+      <V X="1.0" Y="-2.0" Z="3.0" />
+      <V X="1.0" Y="2.0" Z="3.0" />
+      <V X="-1.0" Y="2.0" Z="3.0" />
+    </Vertices>
+    <Normals>
+      <N X="-0.5773502691896258" Y="-0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="0.5773502691896258" Y="-0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="0.5773502691896258" Y="0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="-0.5773502691896258" Z="0.5773502691896258" />
+      <N X="0.5773502691896258" Y="-0.5773502691896258" Z="0.5773502691896258" />
+      <N X="0.5773502691896258" Y="0.5773502691896258" Z="0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="0.5773502691896258" Z="0.5773502691896258" />
+    </Normals>
+    <Triangles>
+      <T><V>0</V><V>1</V><V>2</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-3.0</Dist></T>
+      <T><V>0</V><V>2</V><V>3</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-3.0</Dist></T>
+      <T><V>5</V><V>4</V><V>7</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>3.0</Dist></T>
+      <T><V>5</V><V>7</V><V>6</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>3.0</Dist></T>
+      <T><V>4</V><V>0</V><V>3</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>-1.0</Dist></T>
+      <T><V>4</V><V>3</V><V>7</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>-1.0</Dist></T>
+      <T><V>1</V><V>5</V><V>6</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>6</V><V>2</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>5</V><V>1</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>-2.0</Dist></T>
+      <T><V>4</V><V>1</V><V>0</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>-2.0</Dist></T>
+      <T><V>3</V><V>2</V><V>6</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>2.0</Dist></T>
+      <T><V>3</V><V>6</V><V>7</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>2.0</Dist></T>
+    </Triangles>
+  </W3DMesh>
+</AssetDeclaration>

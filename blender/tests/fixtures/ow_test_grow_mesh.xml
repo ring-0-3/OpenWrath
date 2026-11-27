@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Finding 0038 gate: a RIGID unit-cube sub-object (verts ±1 bone-local, NO <BoneInfluences>)
+       bound to the OFF-ROOT 'joint' bone of ow_test_offroot_skel (translation 3,5,7 + 90° Z).
+       The importer assembles the verts into MODEL space (center ≈ (3,5,7)); the W3D BoundingBox/
+       BoundingSphere below are the mesh's MODEL-space extent (NOT the bone-local ±1 verts) — the
+       real shipped convention (finding 0038: the box is model-space even though <Vertices> are
+       bone-local). An edit that GROWS the mesh past this box must force the exporter to RECOMPUTE
+       the model-space bounds, or the engine frustum-culls the overflow and it vanishes in-game. -->
+  <W3DMesh id="ow_test_grow_mesh" GeometryType="Normal">
+    <BoundingBox>
+      <Min X="2.0" Y="4.0" Z="6.0" />
+      <Max X="4.0" Y="6.0" Z="8.0" />
+    </BoundingBox>
+    <BoundingSphere Radius="1.7320508">
+      <Center X="3.0" Y="5.0" Z="7.0" />
+    </BoundingSphere>
+    <Vertices>
+      <V X="-1.0" Y="-1.0" Z="-1.0" />
+      <V X="1.0" Y="-1.0" Z="-1.0" />
+      <V X="1.0" Y="1.0" Z="-1.0" />
+      <V X="-1.0" Y="1.0" Z="-1.0" />
+      <V X="-1.0" Y="-1.0" Z="1.0" />
+      <V X="1.0" Y="-1.0" Z="1.0" />
+      <V X="1.0" Y="1.0" Z="1.0" />
+      <V X="-1.0" Y="1.0" Z="1.0" />
+    </Vertices>
+    <Triangles>
+      <T><V>0</V><V>1</V><V>2</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>1.0</Dist></T>
+      <T><V>0</V><V>2</V><V>3</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>6</V><V>5</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>7</V><V>6</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>1.0</Dist></T>
+      <T><V>0</V><V>4</V><V>5</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>0</V><V>5</V><V>1</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>2</V><V>6</V><V>7</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>2</V><V>7</V><V>3</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>5</V><V>6</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>6</V><V>2</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>0</V><V>3</V><V>7</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>0</V><V>7</V><V>4</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+    </Triangles>
+  </W3DMesh>
+</AssetDeclaration>

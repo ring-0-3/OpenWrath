@@ -21,6 +21,12 @@ mods_dir       = "/path/to/pfx/drive_c/users/steamuser/Documents/Command & Conqu
 install_skudef = "/path/to/game_install/CNC3EP1_english_1.3.SkuDef"
 openwrath      = "/path/to/openwrath-toolchain"
 
+# --- where new mod SOURCE projects are created (overridable; auto-filled with a VISIBLE default) ---
+# Default: ~/OpenWrath/projects (Linux / macOS / WSL) or %USERPROFILE%\Documents\OpenWrath\projects
+# (native Windows). `openwrath mod new <name>` creates <projects_dir>/<name>; pass an explicit path to
+# `mod new` to override per-project. (Only the BUILT output goes to mods_dir — source stays here.)
+projects_dir   = "/path/to/OpenWrath/projects"
+
 # --- bring-your-own (point these at your own legally-owned files) ---
 # `openwrath init` searches for these and offers what it finds; the last two can also be PRODUCED:
 #   base_manifests -> `openwrath extract-manifests`   (from your installed game's .big archives)

@@ -132,6 +132,13 @@ class MeshGeometry:
     triangles: list[tuple[int, int, int]] = field(default_factory=list)
     # The FXShader texture-slot references, or None when the mesh carries no <FXShader>.
     shader: Optional[ShaderTextures] = None
+    # EDITED-PATH ONLY: the assembled MODEL-space vertex positions, captured at readback
+    # BEFORE the bone-local dis-assembly (finding 0036's `_to_bone_local`). `positions`
+    # above are the bone-local coords W3DMesh stores; the W3D `<BoundingBox>`/`<BoundingSphere>`
+    # are MODEL-space bounds, so they must be recomputed from THESE, not from `positions`
+    # (finding 0038). None on the parse / byte-exact path and on a standalone (unassembled)
+    # import — where model space == bone-local, so the bounds fall back to `positions`.
+    model_space_positions: Optional[list[Vec3]] = None
 
     @property
     def positions(self) -> list[Vec3]:
@@ -629,13 +636,17 @@ def _mesh_geometry_nodes(geo: "MeshGeometry") -> list[Node]:
         out.append(Node("Vertices", children=[_vec3_node("V", v) for v in chan]))
     for chan in geo.normal_channels:
         out.append(Node("Normals", children=[_vec3_node("N", v) for v in chan]))
-    for chan in geo.uv_channels:
-        out.append(Node("TexCoords",
-                        children=[Node("T", {"X": _fnum(u), "Y": _fnum(v)}) for (u, v) in chan]))
+    # Schema child order is Vertices, Normals, Tangents, Binormals, VertexColors, TexCoords,
+    # BoneInfluences, ShadeIndices, Triangles (AssetTypeW3D.xsd complexType "W3DMesh") — so
+    # VertexColors MUST precede TexCoords, or the compiler rejects it ("W3DMesh has invalid
+    # child element 'VertexColors' … expected: TexCoords …"). (finding 0033.)
     if geo.colors:
         out.append(Node("VertexColors", children=[
             Node("C", {"R": _fnum(r), "G": _fnum(g), "B": _fnum(b), "A": _fnum(a)})
             for (r, g, b, a) in geo.colors]))
+    for chan in geo.uv_channels:
+        out.append(Node("TexCoords",
+                        children=[Node("T", {"X": _fnum(u), "Y": _fnum(v)}) for (u, v) in chan]))
     # One <BoneInfluences> channel per influence slot (channel c = the c-th slot of each vertex).
     nchan = max((len(geo.influences[v]) for v in range(geo.vertex_count)), default=0)
     for c in range(nchan):
@@ -645,35 +656,125 @@ def _mesh_geometry_nodes(geo: "MeshGeometry") -> list[Node]:
             bone, weight = slot[c] if c < len(slot) else (0, 0.0)
             inf_nodes.append(Node("I", {"Weight": _fnum(weight), "Bone": str(bone)}))
         out.append(Node("BoneInfluences", children=inf_nodes))
+    # Each <Triangle> MUST carry its face normal <Nrm> and plane distance <Dist> — both are
+    # REQUIRED by the schema (AssetTypeW3D.xsd, complexType "Triangle": V×3, Nrm, Dist). Omit
+    # them and the compiler rejects the mesh with "element 'T' … expected 'Nrm'" (finding 0033).
+    # They are not editable authoring inputs — they are DERIVED from the face geometry — so we
+    # recompute them here from the triangle's own vertices (the geometric plane), exactly as a
+    # decompiled mesh carries them. This is plain plane geometry, not W3D format logic.
+    positions = geo.positions
     tri_nodes = []
     for (a, b, c) in geo.triangles:
-        tri_nodes.append(Node("T", children=[Node("V", text=str(a)),
-                                             Node("V", text=str(b)),
-                                             Node("V", text=str(c))]))
+        nrm, dist = _triangle_plane(positions[a], positions[b], positions[c])
+        tri_nodes.append(Node("T", children=[
+            Node("V", text=str(a)), Node("V", text=str(b)), Node("V", text=str(c)),
+            _vec3_node("Nrm", nrm), Node("Dist", text=_fnum(dist)),
+        ]))
     out.append(Node("Triangles", children=tri_nodes))
     return out
+
+
+def _triangle_plane(p0: "Vec3", p1: "Vec3", p2: "Vec3") -> tuple["Vec3", float]:
+    """The face plane of triangle (p0,p1,p2): a unit normal (winding-consistent, matching the
+    stored vertex order) and the plane distance ``D = N·p0`` (so ``N·X = D`` for points X on the
+    face). Degenerate (zero-area) triangles have no defined normal — fall back to +Z, a harmless
+    placeholder for the stated tier (this path is never byte-compared; see rewrite_mesh_geometry)."""
+    ux, uy, uz = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+    vx, vy, vz = (p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2])
+    nx, ny, nz = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    length = (nx * nx + ny * ny + nz * nz) ** 0.5
+    if length < 1e-12:
+        nx, ny, nz = 0.0, 0.0, 1.0
+    else:
+        nx, ny, nz = nx / length, ny / length, nz / length
+    dist = nx * p0[0] + ny * p0[1] + nz * p0[2]
+    return (nx, ny, nz), dist
+
+
+def _bounds_nodes(positions: list["Vec3"]) -> tuple[Node, Node]:
+    """Compute a ``<BoundingBox>`` (axis-aligned Min/Max) and a ``<BoundingSphere>``
+    (Center + Radius) that CONTAIN every point in ``positions`` — the EDITED-path bounds.
+
+    The W3D bounds are MODEL-space, so ``positions`` MUST be the assembled model-space verts
+    (``MeshGeometry.model_space_positions``), not the stored bone-local ``<Vertices>`` (finding
+    0038). The box is the exact AABB. The sphere is centred on the AABB midpoint with radius =
+    the largest centre→vertex distance — the tightest sphere about that centre, guaranteed to
+    cover all verts (a proper fit, not the carried-through stale one). This is plain geometry
+    (min/max + a distance), not W3D format logic (invariant 3 — the viewer holds no byte logic).
+    An empty vertex set degenerates to a zero box/sphere at the origin."""
+    if not positions:
+        zero = {"X": _fnum(0.0), "Y": _fnum(0.0), "Z": _fnum(0.0)}
+        box = Node("BoundingBox", children=[Node("Min", dict(zero)), Node("Max", dict(zero))])
+        sphere = Node("BoundingSphere", {"Radius": _fnum(0.0)}, children=[Node("Center", dict(zero))])
+        return box, sphere
+    xs = [p[0] for p in positions]
+    ys = [p[1] for p in positions]
+    zs = [p[2] for p in positions]
+    lo = (min(xs), min(ys), min(zs))
+    hi = (max(xs), max(ys), max(zs))
+    ctr = ((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5)
+    radius = 0.0
+    for p in positions:
+        dx, dy, dz = p[0] - ctr[0], p[1] - ctr[1], p[2] - ctr[2]
+        d = (dx * dx + dy * dy + dz * dz) ** 0.5
+        if d > radius:
+            radius = d
+    box = Node("BoundingBox", children=[_vec3_node("Min", lo), _vec3_node("Max", hi)])
+    sphere = Node("BoundingSphere", {"Radius": _fnum(radius)},
+                  children=[_vec3_node("Center", ctr)])
+    return box, sphere
 
 
 def rewrite_mesh_geometry(cap: AssetCapture, geo: "MeshGeometry") -> AssetCapture:
     """Return a new capture with the mesh geometry REPLACED by ``geo`` (the EDITED path).
 
-    Non-geometry children (BoundingBox/Sphere, FXShader, header attrs) are carried through
-    from the original capture. DERIVED structures the exporter cannot faithfully regenerate
-    from an edited Blender mesh — ``AABTree``, ``Tangents``, ``Binormals`` — are DROPPED
-    (the compiler rebuilds/omits them); this is why an edited mesh is stated-tier, never
-    byte-exact. Order: keep the first geometry child's position, insert the rebuilt geometry
-    there, keep every non-geometry child in place."""
+    ``<BoundingBox>``/``<BoundingSphere>`` are **recomputed** from the assembled MODEL-space
+    verts (``geo.model_space_positions``, falling back to ``geo.positions`` for a standalone
+    import where model space == bone-local) and REPLACE the carried-through stash bounds — a
+    grown edit past the shipped bounds otherwise keeps a box that no longer contains the mesh,
+    so the engine frustum-culls the overflow and the raised geometry VANISHES in-game (finding
+    0038). Genuinely non-geometry children (FXShader, header attrs) are still carried through.
+    DERIVED structures the exporter cannot faithfully regenerate — ``AABTree``, ``Tangents``,
+    ``Binormals`` — are DROPPED (the compiler rebuilds/omits them); this is why an edited mesh
+    is stated-tier, never byte-exact. Order: the recomputed bounds replace the stash bounds in
+    place (or are inserted just before the geometry when the stash carried none — schema order
+    puts BoundingBox/BoundingSphere before <Vertices>); the rebuilt geometry replaces the first
+    geometry child's position; every other non-geometry child stays put."""
     geo_nodes = _mesh_geometry_nodes(geo)
+    model_pos = (geo.model_space_positions
+                 if geo.model_space_positions is not None else geo.positions)
+    bbox_node, sphere_node = _bounds_nodes(model_pos)
     new_children: list[Node] = []
     inserted = False
+    seen_box = seen_sphere = False
+
+    def _emit_bounds(into: list[Node]) -> None:
+        nonlocal seen_box, seen_sphere
+        if not seen_box:
+            into.append(bbox_node)
+            seen_box = True
+        if not seen_sphere:
+            into.append(sphere_node)
+            seen_sphere = True
+
     for ch in cap.node.children:
+        if ch.tag == "BoundingBox":
+            new_children.append(bbox_node)   # replace stale stash box with the recomputed one
+            seen_box = True
+            continue
+        if ch.tag == "BoundingSphere":
+            new_children.append(sphere_node)
+            seen_sphere = True
+            continue
         if ch.tag in _MESH_GEOMETRY_TAGS or ch.tag == "AABTree":
             if not inserted:
+                _emit_bounds(new_children)  # ensure bounds precede geometry even if stash lacked them
                 new_children.extend(geo_nodes)
                 inserted = True
             continue  # drop the original geometry/derived node
         new_children.append(ch)
     if not inserted:
+        _emit_bounds(new_children)
         new_children.extend(geo_nodes)
     new_node = Node(tag=cap.node.tag, attrib=dict(cap.node.attrib),
                     text=cap.node.text, children=new_children)

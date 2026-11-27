@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Finding 0038 gate model: binds the ow_test_grow_mesh cube rigidly onto the off-root
+       'joint' bone, so it is assembled into model space at import. Editing it to grow past its
+       shipped BoundingBox must make the edited exporter RECOMPUTE the model-space bounds instead
+       of carrying the stale box through (which would cull the grown geometry in-game). -->
+  <W3DContainer id="ow_test_grow_model" Hierarchy="ow_test_offroot_skel">
+    <SubObject BoneIndex="1" SubObjectID="grow">
+      <RenderObject><Mesh>ow_test_grow_mesh</Mesh></RenderObject>
+    </SubObject>
+  </W3DContainer>
+</AssetDeclaration>

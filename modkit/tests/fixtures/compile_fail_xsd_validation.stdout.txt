@@ -1,0 +1,8 @@
+[00:00:00.0000000] BinaryAssetBuilder 1.0.0.0
+[00:00:00.0612345] [linux-port] skipping plugin 'BinaryAssetBuilder.AudioCompiler.Plugin, BinaryAssetBuilder.AudioCompiler': The type initializer for 'Native.Audio' threw an exception.
+[00:00:00.1146526] Error: Could not load XIncludingReader from Mvp.Xml.dll. xi:include is disabled.
+[00:00:00.1157472] Error: Could not load ExpressionEvaluator from BinaryAssetBuilder.ExpressionEval.dll. Expressions are disabled.
+[00:00:00.1376009] Critical: XML validation error encountered in '/home/user/mods/longredeemer.xml':
+   XML validation error encountered in file:///home/user/mods/longredeemer.xml (line 0, position 0):
+      The element 'T' in namespace 'uri:ea.com:eala:asset' has incomplete content. List of possible elements expected: 'Nrm' in namespace 'uri:ea.com:eala:asset'.
+[00:00:00.1390000] Critical: Document processing aborted.

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Finding 0036 gate model: binds a RIGID and a SKINNED sub-object onto the off-root
+       'joint' skeleton, so both are assembled into model space at import and must be inverted
+       back to their origin-centered bone-local frame on edited export. -->
+  <W3DContainer id="ow_test_offroot_model" Hierarchy="ow_test_offroot_skel">
+    <SubObject BoneIndex="1" SubObjectID="rig">
+      <RenderObject><Mesh>ow_test_offroot_rigid</Mesh></RenderObject>
+    </SubObject>
+    <SubObject BoneIndex="0" SubObjectID="skn">
+      <RenderObject><Mesh>ow_test_offroot_skin</Mesh></RenderObject>
+    </SubObject>
+  </W3DContainer>
+</AssetDeclaration>

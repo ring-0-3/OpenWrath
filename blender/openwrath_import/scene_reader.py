@@ -158,12 +158,98 @@ def compare_mesh_geometry(obj: bpy.types.Object, geo: wx.MeshGeometry) -> tuple[
 # Edited-path reconstruction (stated tier)
 # --------------------------------------------------------------------------- #
 
+def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
+                   source_index: Optional[list] = None,
+                   blender_vcount: Optional[int] = None) -> wx.MeshGeometry:
+    """Bring the LIVE (model-space) verts + normals back into the sub-object's stored
+    bone-local frame — the inverse of the importer's bind-pose assembly (finding 0036).
+
+    When a mesh is imported as part of a full model its verts are BAKED into model space
+    (``scene_builder._assemble``: rigid → ``worlds[bone] @ v``; skinned → ``worlds[channel0] @ v``).
+    The edited path reads those back raw, but W3DMesh stores verts in the sub-object's OWN
+    bone-relative frame; writing model-space verts makes the engine apply the bone transform a
+    second time (rigid parts fling away, skins explode into spikes). This undoes the assembly so
+    the edited ``<Vertices>`` land exactly where the format expects them.
+
+    The placement frame per vertex (rigid bone index / skinned channel-0 reference bone) is taken
+    from the ORIGINAL stashed geometry — the EXACT frames the importer passed to ``_assemble`` —
+    so an unmodified (no-op) edit recovers the shipped bone-local coordinates bit-for-bit, and it
+    stays correct when the reference bone is off-root or a weight-0 "ghost" (the Redeemer foot;
+    the live readback drops weight-0 groups, so the live influences cannot be trusted to name the
+    original slot-0 bone). Reuses ``scene_builder._disassemble`` / ``_pivot_world_matrices`` /
+    ``reference_bone`` as the single placement authority (invariant 3). Returns ``live_geo``
+    unchanged when the mesh was never assembled (standalone import — already bone-local) or the
+    parent armature/hierarchy can't be recovered (honest fallback — cannot invert without it)."""
+    from dataclasses import replace
+
+    if not obj.get(sb.ASSEMBLED_KEY):
+        return live_geo  # standalone import: verts are the decoded bone-local coords already
+    arm = obj.parent if (obj.parent is not None and obj.parent.type == "ARMATURE") else None
+    hcap = read_capture(arm.data) if arm is not None else None
+    if hcap is None or hcap.asset_type != "W3DHierarchy":
+        return live_geo  # no skeleton to invert against → leave as-is (cannot reproduce frames)
+
+    worlds = sb._pivot_world_matrices(wx.hierarchy_from_capture(hcap))
+    bone_index = int(obj.get(sb.BONE_INDEX_KEY, 0))
+
+    # Drive the inverse by the frames the IMPORTER placed by (the ORIGINAL stashed influences,
+    # which carry the weight-0 slot-0 "ghost" the live readback drops). The edited reconstruction
+    # SPLITS vertices at UV/normal seams (finding 0037), so the output vertex count no longer
+    # matches the stash 1:1; ``source_index`` maps each split vertex back to its original Blender
+    # (== original W3D) vertex, so we look up its original influences by source index. This keeps
+    # the 0036 re-framing exact per split vertex — all copies of a seam vertex share the source
+    # vertex's slot-0 reference bone. We can only trust that alignment while no structural
+    # add/remove happened (the pre-split Blender vertex count still equals the stash's); otherwise
+    # fall back to the live influences (stated tier either way).
+    orig_cap = read_capture(obj.data)
+    orig_geo = wx.mesh_geometry_from_capture(orig_cap) if orig_cap is not None else None
+    framed = live_geo
+    if (orig_geo is not None and source_index is not None and blender_vcount is not None
+            and orig_geo.vertex_count == blender_vcount):
+        framed_infl = [orig_geo.influences[source_index[i]] for i in range(live_geo.vertex_count)]
+        framed = replace(live_geo, influences=framed_infl)
+    elif orig_geo is not None and source_index is None and orig_geo.vertex_count == live_geo.vertex_count:
+        # Legacy (non-split) caller: align the stash influences by vertex index directly.
+        framed = replace(live_geo, influences=orig_geo.influences)
+
+    # Capture the assembled MODEL-space positions BEFORE disassembly — the W3D bounding
+    # box/sphere are model-space bounds and must be recomputed from these, not from the
+    # bone-local <Vertices> the exporter writes below (finding 0038). `live_geo.positions`
+    # (channel 0) is exactly the model-space snapshot the readback read off the Blender mesh.
+    model_space = [tuple(p) for p in live_geo.positions]
+
+    positions, normals = sb._disassemble(framed, worlds, bone_index)
+    new_pos = [tuple(p) for p in positions]
+    new_norm = [tuple(n) for n in normals] if normals is not None else None
+    return replace(
+        live_geo,
+        position_channels=[new_pos] + list(live_geo.position_channels[1:]),
+        normal_channels=(([new_norm] + list(live_geo.normal_channels[1:]))
+                         if new_norm is not None else live_geo.normal_channels),
+        model_space_positions=model_space,
+    )
+
+
 def live_mesh_geometry(obj: bpy.types.Object) -> wx.MeshGeometry:
     """Build a :class:`w3x_xml.MeshGeometry` from Blender's LIVE mesh — the edited (stated)
-    path. Normals come from Blender's corner normals (int16-quantised); bone ids are
-    recovered from ``bone_<id>`` vertex-group names where present. Not byte-exact by
-    construction; it only needs to load + render."""
-    rb = sb.readback_mesh(obj)
+    path. Normals come from Blender's corner normals (int16-quantised); each bone influence's
+    id is recovered from its vertex-group NAME by inverting the importer's own
+    ``bone_name_map`` (via :func:`_group_name_to_bone_id`), with the ``bone_<id>`` parse only
+    as the fallback-named case. Not byte-exact by construction; it only needs to load + render.
+
+    Finding 0035: a full-model import names skin groups after the REAL bone/pivot names
+    (``ROOTTRANSFORM``, ``B_SPINE``, …), not ``bone_<id>``. The old readback parsed only the
+    ``bone_<id>`` fallback, so every real name fell to ``else 0`` — the whole skin collapsed to
+    bone 0 and rendered welded to the root. Inverting the SAME map the importer built (invariant
+    3: one source of truth) resolves real names correctly; a name that matches neither the map
+    nor the fallback is raised, never silently zeroed.
+
+    Finding 0037: the readback SPLITS vertices at per-corner UV/normal/colour seams
+    (:func:`scene_builder.readback_mesh_split`) — one W3D vertex per distinct corner tuple, with
+    the triangles remapped — so UV seams survive export (W3D represents a seam by duplicating the
+    vertex). Positions and bone influences of each split vertex come from its source Blender
+    vertex, so the 0035 bone-id and 0036 bone-local paths still key off the source vertex."""
+    rb = sb.readback_mesh_split(obj)
     vcount = rb["vertex_count"]
     positions = [tuple(p) for p in rb["positions"]]
     normals = None
@@ -173,12 +259,23 @@ def live_mesh_geometry(obj: bpy.types.Object) -> wx.MeshGeometry:
     if rb["uvs"] is not None:
         uvs = [tuple(u) if u is not None else (0.0, 0.0) for u in rb["uvs"]]
     colors = rb["colors"]
+    name_to_id = _group_name_to_bone_id(obj)  # real bone name -> id (importer's own map)
     influences: list[list[tuple[int, float]]] = [[] for _ in range(vcount)]
     for v in range(vcount):
         for name, w in rb["influences"][v].items():
-            bone = int(name.split("_", 1)[1]) if name.startswith("bone_") else 0
+            if name in name_to_id:
+                bone = name_to_id[name]
+            elif name.startswith("bone_"):
+                bone = int(name.split("_", 1)[1])
+            else:
+                raise ValueError(
+                    f"mesh '{obj.name}': skin vertex group '{name}' resolves to no bone id — "
+                    f"it is neither a hierarchy bone name (importer's bone_name_map) nor a "
+                    f"'bone_<id>' fallback name. Refusing to silently weld it to bone 0 "
+                    f"(finding 0035). Keep the importer's group names, or rename to 'bone_<id>'."
+                )
             influences[v].append((bone, w))
-    return wx.MeshGeometry(
+    geo = wx.MeshGeometry(
         name=obj.data.name,
         vertex_count=vcount,
         position_channels=[positions],
@@ -188,6 +285,13 @@ def live_mesh_geometry(obj: bpy.types.Object) -> wx.MeshGeometry:
         influences=influences,
         triangles=[tuple(t) for t in rb["triangles"]],
     )
+    # The Blender mesh holds assembled MODEL-space verts; convert them back to the sub-object's
+    # stored bone-local frame before they are written as <Vertices> (finding 0036). No-op for a
+    # standalone (unassembled) import. Triangle <Nrm>/<Dist> are recomputed by the writer from
+    # these re-framed positions, so face planes follow into the same frame automatically. Pass the
+    # split->source map so the re-framing uses each split vertex's SOURCE bone frame (0037).
+    return _to_bone_local(obj, geo, source_index=rb["source_index"],
+                          blender_vcount=rb["blender_vertex_count"])
 
 
 # --------------------------------------------------------------------------- #

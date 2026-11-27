@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Finding 0036 gate: a SKINNED sub-object whose CHANNEL-0 reference bone is the OFF-ROOT
+       'joint' (pivot 1), not the identity root. Its verts are authored origin-centered in that
+       bone's frame; the importer places each at worlds[1] @ v (model space). An unmodified edit
+       must invert worlds[1] per vertex and recover this origin-centered bbox — the strongest
+       check: a no-op reconstruction must round-trip the coordinates even off-root. -->
+  <W3DMesh id="ow_test_offroot_skin" GeometryType="Skin">
+    <Vertices>
+      <V X="-1.0" Y="-2.0" Z="-3.0" />
+      <V X="1.0" Y="-2.0" Z="-3.0" />
+      <V X="1.0" Y="2.0" Z="-3.0" />
+      <V X="-1.0" Y="2.0" Z="-3.0" />
+      <V X="-1.0" Y="-2.0" Z="3.0" />
+      <V X="1.0" Y="-2.0" Z="3.0" />
+      <V X="1.0" Y="2.0" Z="3.0" />
+      <V X="-1.0" Y="2.0" Z="3.0" />
+    </Vertices>
+    <Normals>
+      <N X="-0.5773502691896258" Y="-0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="0.5773502691896258" Y="-0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="0.5773502691896258" Y="0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="-0.5773502691896258" Z="0.5773502691896258" />
+      <N X="0.5773502691896258" Y="-0.5773502691896258" Z="0.5773502691896258" />
+      <N X="0.5773502691896258" Y="0.5773502691896258" Z="0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="0.5773502691896258" Z="0.5773502691896258" />
+    </Normals>
+    <BoneInfluences>
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+      <I Weight="1.0" Bone="1" />
+    </BoneInfluences>
+    <Triangles>
+      <T><V>0</V><V>1</V><V>2</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-3.0</Dist></T>
+      <T><V>0</V><V>2</V><V>3</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-3.0</Dist></T>
+      <T><V>5</V><V>4</V><V>7</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>3.0</Dist></T>
+      <T><V>5</V><V>7</V><V>6</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>3.0</Dist></T>
+      <T><V>4</V><V>0</V><V>3</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>-1.0</Dist></T>
+      <T><V>4</V><V>3</V><V>7</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>-1.0</Dist></T>
+      <T><V>1</V><V>5</V><V>6</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>6</V><V>2</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>5</V><V>1</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>-2.0</Dist></T>
+      <T><V>4</V><V>1</V><V>0</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>-2.0</Dist></T>
+      <T><V>3</V><V>2</V><V>6</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>2.0</Dist></T>
+      <T><V>3</V><V>6</V><V>7</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>2.0</Dist></T>
+    </Triangles>
+  </W3DMesh>
+</AssetDeclaration>

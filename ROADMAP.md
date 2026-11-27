@@ -87,13 +87,21 @@ strength: finish what's decidable, then validate the keystone, then the frontier
    on the texture-edit operator chains the proven [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md)
    commands (`mod build-local --install` → `mod activate`) in one click — stated-tier, reuses the existing CLI, no new
    in-game claim (`test_textures.py` covers name-resolution/order/force/abort).
-   - ⛔ **Mesh "send to game" is deliberately NOT shipped — GATED.** A mesh *edit's* write-path is verified (0025
-     packer + 0028 round-trip gate), but **in-game acceptance of an edited/new mesh has never been proven** — there is
-     no mesh analogue of finding 0031. A one-click "send model to game" would ship an **unverified** capability and
-     imply parity with the texture loop. **Gate:** first prove the mesh-edit→in-game loop decidably (edit a shipped
-     mesh → package via the record/overlay route → load in KW → renders, no crash) and write it up as a finding; only
-     then wire the button (EXPERIMENTAL-labelled until that finding exists). The model exporter remains Export ▸
-     *OpenWrath Asset (.xml)* (round-trip tier), with no in-game chain behind it.
+   - ✅ **Mesh-edit → in-game GATE CLEARED ([0034](docs/findings/0034-mesh-edit-to-in-game-proven-stated-tier.md),
+     2026-11-27).** An edited `W3DMesh` (`REDEEMER_TOP`) exported → `mod build-local` record overlay → **loads +
+     renders on retail 1.3, no crash, team-colour intact** — the mesh analogue of 0031. The one-click mesh **"send to
+     game"** is now unblocked **for the stated tier** (build it with the skinned-deformation caveat below, not implying
+     clean deformation). **Known limitation (0034):** a *skinned* mesh deforms wrong after a geometry edit unless the
+     author weight-paints the edited verts (unweighted verts export as bone 0 → pulled to origin); author's rigging
+     job, not a tooling defect — rigid parts deform cleanly. Still 📋: a convenience `mesh override` CLI (analogue of
+     `texture override`) now that the manual route is proven.
+   - 🩹 **Edited-mesh export blocker FIXED ([0033](docs/findings/0033-blender-edited-mesh-export-drops-normals-on-blender-5x.md), 2026-11-27).**
+     The first real exercise of the stated-tier (edited-mesh) reconstruction against the compiler found the edited
+     path emitted triangles with **no per-face `<Nrm>`/`<Dist>`** (schema-required) and **silently dropped every
+     untriangulated quad/n-gon** — both now fixed, with a new decidable sub-anchor 0028 omitted: an **edited** mesh
+     export that **compiles + validates** (`blender/tests/test_edited_export_compiles.py`). This clears the write-path
+     blocker; **the mesh-edit→in-game gate above is still open** (compiling ≠ in-game-accepted) — re-run the in-game
+     test with a real edited mesh to close it.
 8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)

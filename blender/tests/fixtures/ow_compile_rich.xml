@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Schema-complete, ZERO-EA synthetic W3DMesh for the edited-export COMPILE gate
+     (test_edited_export_compiles.py / findings 0033 + 0034). This is the CHANNEL-COMPLETE
+     fixture: unlike the earlier plain-cube fixture it carries EVERY per-vertex/per-face
+     channel the stated-tier reconstruction can emit —
+         <Normals>, <VertexColors> (non-white), <TexCoords>, <BoneInfluences> (skinned),
+     and 12 <Triangles>. Why: the plain cube exercised only a SUBSET of channels, so a
+     real user build hit a bug the gate missed — <VertexColors> emitted AFTER <TexCoords>
+     when the schema wants it before (0034). The gate must exercise every channel, in
+     schema order, or an ordering/omission bug in an unexercised channel ships.
+
+     It is a Skin mesh (GeometryType="Skin") with two <BoneInfluences> channels so the
+     importer builds vertex groups (bone_0/bone_1) and the readback carries them back —
+     exercising the multi-channel BoneInfluences emission (schema maxOccurs=2). Weights
+     are arbitrary (the gate never byte-compares this path).
+
+     Triangles intentionally OMIT the per-face <Nrm>/<Dist> here — the importer never reads
+     them and the edited export must REGENERATE them; the gate proves exactly that. Zero EA
+     content: synthetic cube, empty FXShader texture value, no reference manifests needed. -->
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <W3DMesh id="ow_compile_rich" GeometryType="Skin">
+    <BoundingBox><Min X="-1.0" Y="-1.0" Z="-1.0" /><Max X="1.0" Y="1.0" Z="1.0" /></BoundingBox>
+    <BoundingSphere Radius="1.7320508"><Center X="0.0" Y="0.0" Z="0.0" /></BoundingSphere>
+    <Vertices>
+      <V X="-1.0" Y="-1.0" Z="-1.0" />
+      <V X="1.0" Y="-1.0" Z="-1.0" />
+      <V X="1.0" Y="1.0" Z="-1.0" />
+      <V X="-1.0" Y="1.0" Z="-1.0" />
+      <V X="-1.0" Y="-1.0" Z="1.0" />
+      <V X="1.0" Y="-1.0" Z="1.0" />
+      <V X="1.0" Y="1.0" Z="1.0" />
+      <V X="-1.0" Y="1.0" Z="1.0" />
+    </Vertices>
+    <Normals>
+      <N X="-0.5773503" Y="-0.5773503" Z="-0.5773503" />
+      <N X="0.5773503" Y="-0.5773503" Z="-0.5773503" />
+      <N X="0.5773503" Y="0.5773503" Z="-0.5773503" />
+      <N X="-0.5773503" Y="0.5773503" Z="-0.5773503" />
+      <N X="-0.5773503" Y="-0.5773503" Z="0.5773503" />
+      <N X="0.5773503" Y="-0.5773503" Z="0.5773503" />
+      <N X="0.5773503" Y="0.5773503" Z="0.5773503" />
+      <N X="-0.5773503" Y="0.5773503" Z="0.5773503" />
+    </Normals>
+    <VertexColors>
+      <C R="0.1" G="0.2" B="0.3" A="1.0" />
+      <C R="0.9" G="0.2" B="0.3" A="1.0" />
+      <C R="0.9" G="0.8" B="0.3" A="1.0" />
+      <C R="0.1" G="0.8" B="0.3" A="1.0" />
+      <C R="0.1" G="0.2" B="0.7" A="1.0" />
+      <C R="0.9" G="0.2" B="0.7" A="1.0" />
+      <C R="0.9" G="0.8" B="0.7" A="1.0" />
+      <C R="0.1" G="0.8" B="0.7" A="1.0" />
+    </VertexColors>
+    <TexCoords>
+      <T X="0.0" Y="0.0" />
+      <T X="1.0" Y="0.0" />
+      <T X="1.0" Y="1.0" />
+      <T X="0.0" Y="1.0" />
+      <T X="0.0" Y="0.0" />
+      <T X="1.0" Y="0.0" />
+      <T X="1.0" Y="1.0" />
+      <T X="0.0" Y="1.0" />
+    </TexCoords>
+    <BoneInfluences>
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+      <I Weight="0.75" Bone="0" />
+    </BoneInfluences>
+    <BoneInfluences>
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+      <I Weight="0.25" Bone="1" />
+    </BoneInfluences>
+    <Triangles>
+      <T><V>0</V><V>1</V><V>2</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-1.0</Dist></T>
+      <T><V>0</V><V>2</V><V>3</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-1.0</Dist></T>
+      <T><V>5</V><V>4</V><V>7</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>1.0</Dist></T>
+      <T><V>5</V><V>7</V><V>6</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>0</V><V>3</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>3</V><V>7</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>5</V><V>6</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>6</V><V>2</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>5</V><V>1</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>1</V><V>0</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>3</V><V>2</V><V>6</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>3</V><V>6</V><V>7</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>1.0</Dist></T>
+    </Triangles>
+    <FXShader ShaderName="ObjectsGDI.fx" TechniqueName="" TechniqueIndex="0">
+      <Constants>
+        <Texture Name="DiffuseTexture"><Value></Value></Texture>
+      </Constants>
+    </FXShader>
+  </W3DMesh>
+</AssetDeclaration>

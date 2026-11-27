@@ -274,6 +274,43 @@ def _assemble(mesh: wx.MeshGeometry, worlds: list, bone_index: int):
     return positions, normals
 
 
+def _disassemble(mesh: wx.MeshGeometry, worlds: list, bone_index: int):
+    """Inverse of :func:`_assemble`: transform MODEL-space geometry back into the sub-object's
+    authored (bone-local) frame — the exact frame W3DMesh stores vertices in. Returns
+    (positions, normals) bone-local lists.
+
+    This mirrors :func:`_assemble` term-for-term — same rigid-vs-skinned rule, same per-vertex
+    bone via :func:`reference_bone` — applying each placement matrix's INVERSE instead of the
+    matrix:
+      * RIGID  (no influences): v = worlds[bone_index]^-1 @ v_model.
+      * SKINNED: v = worlds[channel-0 bone]^-1 @ v_model — the same slot-0 reference bone the
+        importer placed the vertex by, so the inverse is exact even when that bone is off-root
+        (a real offset/rotation) and even when slot 0 is a weight-0 "ghost" (the Redeemer foot).
+    Normals use the inverse's 3x3 (rotation), mirroring _assemble's ``m.to_3x3() @ n``, so the
+    normals land in the SAME frame as the positions. The ONE placement model is
+    _assemble/reference_bone (invariant 3); this is its algebraic inverse, not a second model.
+
+    Finding 0036: the edited-export path previously wrote the raw assembled (model-space) verts
+    as <Vertices>, so the engine applied the bone transform a SECOND time → parts displaced /
+    skins exploded. This undoes the assembly so edited verts land in the stored bone-local frame.
+    """
+    def wm(b):
+        return worlds[b] if 0 <= b < len(worlds) else None
+
+    skinned = any(mesh.influences)
+    positions, normals = [], ([] if mesh.normals else None)
+    for vi in range(mesh.vertex_count):
+        p = Vector(mesh.positions[vi])
+        n = Vector(mesh.normals[vi]) if mesh.normals else None
+        b = reference_bone(mesh, vi, bone_index) if skinned else bone_index
+        m = wm(b)
+        inv = m.inverted() if m is not None else None
+        positions.append((inv @ p) if inv is not None else p)
+        if n is not None:
+            normals.append((inv.to_3x3() @ n).normalized() if inv is not None else n)
+    return positions, normals
+
+
 def build_mesh(mesh: wx.MeshGeometry,
                collection: Optional[bpy.types.Collection] = None,
                bone_names: Optional[dict[int, str]] = None,
@@ -349,11 +386,41 @@ def build_mesh(mesh: wx.MeshGeometry,
     return obj
 
 
+def _corner_normals_accessor(obj: bpy.types.Object):
+    """Blender's per-corner custom-normal accessor (``mesh.corner_normals``), or ``None`` when
+    the accessor is genuinely absent (a Blender older than 4.1 — a real, labelled degrade so the
+    caller omits the schema-OPTIONAL <Normals> channel).
+
+    Honest failure (finding 0033): the old code swallowed BOTH ``AttributeError`` and
+    ``RuntimeError`` into "no normals", so a mesh whose corner normals could not be read was
+    exported silently without saying so. We distinguish them:
+      * ``AttributeError`` — accessor absent (pre-4.1): return ``None`` (labelled degrade).
+      * ``RuntimeError`` — the accessor exists but the mesh state won't yield normals (e.g. the
+        object is still in Edit Mode): raise a clear, named error so the user fixes the state
+        instead of shipping a lit-wrong mesh — NEVER silently dropped.
+    The ONE place both readbacks acquire corner normals (invariant 3 — no re-derivation)."""
+    try:
+        return obj.data.corner_normals  # Blender 4.1+/5.x
+    except AttributeError:
+        return None                     # accessor absent (pre-4.1) — labelled degrade
+    except RuntimeError as e:           # present but unreadable in this state — never swallow it
+        raise RuntimeError(
+            f"mesh '{obj.name}': corner normals are unavailable in the current mesh state "
+            f"({e}). Switch the object to Object Mode before exporting."
+        ) from e
+
+
 def readback_mesh(obj: bpy.types.Object) -> dict:
     """Read a built mesh back into plain Python, for the self-consistency gate.
 
     Returns per-vertex positions / normals / uvs / colors / influences and the
     triangle list, exactly as the importer represented them in Blender.
+
+    This is the PER-VERTEX readback: per-corner attributes (normals, UVs) are collapsed to one
+    value per Blender vertex. It is the basis of the byte-exact *edit-detection* coupling
+    (:func:`scene_reader.compare_mesh_geometry`), which compares index-aligned against the stash,
+    so it must stay one-entry-per-Blender-vertex. The EDITED reconstruction instead uses
+    :func:`readback_mesh_split`, which preserves per-corner seams (finding 0037).
     """
     me = obj.data
     positions = [tuple(v.co) for v in me.vertices]
@@ -363,17 +430,14 @@ def readback_mesh(obj: bpy.types.Object) -> dict:
     # corner and therefore no stored custom normal — its entry stays None. We keep
     # those Nones in the list (rather than discarding the whole readback) so the gate
     # can compare only the vertices that actually carry a normal and report the rest
-    # honestly. ``normals is None`` is reserved for "the corner-normal API is
-    # unavailable" (old Blender) — a different, real failure.
+    # honestly.
     normals = None
-    try:
-        cn = me.corner_normals  # Blender 4.1+/5.x
+    cn = _corner_normals_accessor(obj)
+    if cn is not None:
         per_vertex = [None] * len(me.vertices)
         for loop in me.loops:
             per_vertex[loop.vertex_index] = tuple(cn[loop.index].vector)
         normals = per_vertex
-    except (AttributeError, RuntimeError):
-        normals = None
 
     uvs = None
     if me.uv_layers:
@@ -394,11 +458,14 @@ def readback_mesh(obj: bpy.types.Object) -> dict:
     for v in me.vertices:
         influences.append({gname[ge.group]: ge.weight for ge in v.groups})
 
-    triangles = []
-    for poly in me.polygons:
-        vi = list(poly.vertices)
-        if len(vi) == 3:
-            triangles.append(tuple(vi))
+    # Triangles: W3DMesh is a triangle-only format, but a user may leave quads / n-gons in an
+    # edited mesh. The old code kept ONLY faces that already had exactly 3 vertices and silently
+    # DROPPED every quad/n-gon — a mesh edited without triangulating exported with missing faces
+    # (finding 0033). Read Blender's own loop-triangulation instead, which fans every polygon
+    # (incl. quads/n-gons) into triangles non-destructively, so no authored face is lost. For a
+    # mesh that is already all-triangles this yields exactly the original faces.
+    me.calc_loop_triangles()
+    triangles = [tuple(int(v) for v in lt.vertices) for lt in me.loop_triangles]
 
     return {
         "vertex_count": len(me.vertices),
@@ -407,6 +474,133 @@ def readback_mesh(obj: bpy.types.Object) -> dict:
         "uvs": uvs,
         "colors": colors,
         "influences": influences,   # per vertex: {group_name: weight}
+        "triangles": triangles,
+    }
+
+
+def readback_mesh_split(obj: bpy.types.Object) -> dict:
+    """Readback for the EDITED (stated) path: SPLIT vertices at per-corner attribute
+    discontinuities — one output vertex per unique ``(source_vertex, uv, colour)`` tuple seen
+    across the face-corners — and remap the triangles to the split set (finding 0037).
+
+    Why this and not :func:`readback_mesh`'s per-vertex collapse: Blender stores a UV **seam** as a
+    SINGLE vertex carrying *different* UVs on its different face-corners (loops). W3D — like every
+    GPU vertex format — stores a seam by **duplicating the vertex** (one copy per distinct UV). The
+    per-vertex collapse keeps only one UV per seam vertex (last-corner-wins), tearing the seam → the
+    texture stretches in-game (worst on tiling regions like the extruded Redeemer spine).
+    Re-splitting here reproduces the format's own seam representation. The byte-exact path is
+    unaffected (it emits the already-split stash); only this reconstruction must re-split.
+
+    **Split key = UV and colour — NOT normal.** Those are the per-corner attributes Blender stores
+    LOSSLESSLY, exactly as authored (a UV/colour seam is an exact per-loop value difference). Corner
+    NORMALS are deliberately excluded from the key: Blender recomputes ``corner_normals`` with
+    sub-float noise (~1e-4) that differs corner-to-corner even on a perfectly SMOOTH vertex, so
+    splitting on the exact normal tuple would spuriously duplicate every vertex (a plain cube: 8 ->
+    36) with no real seam — bloating the mesh and breaking the index alignment the 0035/0036 gates
+    rely on. Instead each split copy simply CARRIES the normal of its first face-corner (the same
+    per-vertex normal handling the proven byte-exact-detection readback uses); this keeps normals
+    correct for the common case without inventing an arbitrary noise threshold.
+
+    Returns the same per-vertex shape as :func:`readback_mesh`, but indexed by SPLIT vertex, plus:
+      * ``source_index`` — split vertex -> original Blender vertex index. Positions and bone
+        influences are carried from the SOURCE vertex (a split changes only the per-corner
+        UV/normal/colour, never the position or the skin weights), so the 0035 bone-id mapping and
+        the 0036 bone-local re-framing still key off the source vertex's bone/reference per split
+        vertex.
+      * ``blender_vertex_count`` — ``len(me.vertices)`` (the pre-split count), for the caller's
+        original-stash alignment check.
+
+    Ordering: split vertices are emitted in SOURCE-vertex-index order, then by first-encountered
+    corner tuple within each source vertex, with every vertex contributing at least one entry
+    (unreferenced vertices included, position only). So a mesh with NO per-corner discontinuities
+    — exactly what the importer builds, since it assigns one UV/normal per vertex to every loop —
+    yields one split vertex per source vertex with ``id == source index``: the seamless/unedited
+    case is byte-for-byte the old per-vertex layout, and the 0035/0036 gates keep their alignment.
+    Pure scene readback — no format/byte logic."""
+    me = obj.data
+    me.calc_loop_triangles()
+
+    uvl = me.uv_layers[0] if me.uv_layers else None
+    cn = _corner_normals_accessor(obj)
+    # Colours are POINT (per-vertex — the importer's domain) or CORNER (per-loop) domain; read
+    # per-corner only in the CORNER case so a user-authored corner-colour seam also splits.
+    ca = me.color_attributes[0] if me.color_attributes else None
+    color_is_corner = ca is not None and ca.domain == "CORNER"
+
+    def corner_uv(li):
+        return tuple(uvl.data[li].uv) if uvl is not None else None
+
+    def corner_normal(li):
+        return tuple(cn[li].vector) if cn is not None else None
+
+    def corner_color(li, vi):
+        if ca is None:
+            return None
+        return tuple(ca.data[li if color_is_corner else vi].color)
+
+    # Group each source vertex's loops so ids are assigned in vertex-index order (the no-seam
+    # case then reproduces the old 1:1 layout — see the ordering note above).
+    loops_by_vertex: list[list[int]] = [[] for _ in range(len(me.vertices))]
+    for lt in me.loop_triangles:
+        for li, vi in zip(lt.loops, lt.vertices):
+            loops_by_vertex[vi].append(li)
+
+    key_to_new: dict = {}
+    source_index: list[int] = []
+    positions: list = []
+    uvs_out = [] if uvl is not None else None
+    normals_out = [] if cn is not None else None
+    colors_out = [] if ca is not None else None
+
+    def emit(vi, uv, col, nrm):
+        """Register a split vertex for the (source vertex, uv, colour) key; the NORMAL is not part
+        of the key — the first corner to create this split sets its carried normal."""
+        key = (vi, uv, col)
+        nv = key_to_new.get(key)
+        if nv is None:
+            nv = len(source_index)
+            key_to_new[key] = nv
+            source_index.append(vi)
+            positions.append(tuple(me.vertices[vi].co))
+            if uvs_out is not None:
+                uvs_out.append(uv)
+            if colors_out is not None:
+                colors_out.append(col)
+            if normals_out is not None:
+                normals_out.append(nrm)
+        return nv
+
+    for vi in range(len(me.vertices)):
+        lis = loops_by_vertex[vi]
+        if not lis:
+            # Unreferenced vertex (no face-corner): keep it (position only), matching the old
+            # readback's inclusion of every vertex and preserving index alignment.
+            emit(vi, None, None, None)
+            continue
+        for li in lis:
+            emit(vi, corner_uv(li), corner_color(li, vi), corner_normal(li))
+
+    triangles: list = []
+    for lt in me.loop_triangles:
+        tri = []
+        for li, vi in zip(lt.loops, lt.vertices):
+            tri.append(key_to_new[(vi, corner_uv(li), corner_color(li, vi))])
+        triangles.append(tuple(tri))
+
+    # Bone influences per SOURCE vertex (group name -> weight), then carried onto each split copy.
+    gname = {g.index: g.name for g in obj.vertex_groups}
+    src_infl = [{gname[ge.group]: ge.weight for ge in v.groups} for v in me.vertices]
+    influences = [src_infl[src] for src in source_index]
+
+    return {
+        "vertex_count": len(source_index),
+        "blender_vertex_count": len(me.vertices),
+        "source_index": source_index,
+        "positions": positions,
+        "normals": normals_out,
+        "uvs": uvs_out,
+        "colors": colors_out,
+        "influences": influences,   # per split vertex: {group_name: weight}
         "triangles": triangles,
     }
 

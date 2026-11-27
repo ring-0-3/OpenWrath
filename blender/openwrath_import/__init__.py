@@ -375,6 +375,66 @@ def export_all(dirpath, *, report=print):
     return len(results), results
 
 
+def _is_identity(m, tol=1e-6) -> bool:
+    """True if a 4x4 Blender matrix is the identity (within ``tol``) — no bpy/mathutils import."""
+    for i in range(4):
+        for j in range(4):
+            if abs(m[i][j] - (1.0 if i == j else 0.0)) > tol:
+                return False
+    return True
+
+
+def _warn_if_transformed(obj, report) -> None:
+    """WARN (never auto-apply) if an object carries a non-identity OBJECT transform.
+
+    The exporter reads a mesh's LOCAL vertex coords (scene_reader), so an Object-Mode
+    move/rotate/scale is NOT baked into the export — a real, recurring user confusion. We
+    surface it honestly and tell them to apply it first; we never silently mutate the scene."""
+    if not _is_identity(obj.matrix_basis):
+        report(f"WARNING: '{obj.name}' has a non-identity object transform "
+               f"(location/rotation/scale). An Object-Mode move is NOT exported — the exporter "
+               f"reads local vertex coords. Apply it first (Ctrl+A -> All Transforms) to bake "
+               f"it into the geometry.")
+
+
+def export_selected(dirpath, objs, *, report=print):
+    """Export every SELECTED object that is a stashed OpenWrath MESH to ``dirpath`` as
+    ``<Type>.<id>.xml`` (the same decompile-stream naming :func:`export_all` uses — the asset
+    **id inside** the XML, not the Blender object name, is what binds an override).
+
+    A thin iteration layer: each mesh goes through the existing
+    :func:`scene_reader.export_mesh_object` (tier decided + reported there — ``byte-exact`` for
+    an unmodified mesh, ``stated`` for an edited one, never silently upgraded). A selected object
+    that is not a mesh, or a mesh that carries no OpenWrath import stash, is SKIPPED and reported
+    — one bad selection never aborts the run. A non-identity object transform is WARNED (see
+    :func:`_warn_if_transformed`). Returns ``(count, [(type,id,tier), ...], [(name,reason), ...])``.
+    """
+    sr = _sr()
+    stash_key = sr.sb.STASH_KEY
+    results: list[tuple[str, str, str]] = []
+    skipped: list[tuple[str, str]] = []
+    for obj in objs:
+        if obj.type != "MESH" or obj.data is None:
+            report(f"skipped '{obj.name}': not a mesh object (only imported W3DMesh objects export).")
+            skipped.append((obj.name, "not a mesh"))
+            continue
+        if not obj.data.get(stash_key):
+            report(f"skipped '{obj.name}': carries no OpenWrath import stash "
+                   f"(it was not imported by this add-on — nothing to export).")
+            skipped.append((obj.name, "no OpenWrath stash"))
+            continue
+        _warn_if_transformed(obj, report)
+        cap, tier, note = sr.export_mesh_object(obj)
+        out = os.path.join(dirpath, f"{cap.asset_type}.{cap.asset_id}.xml")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(w3x_xml.serialize_capture(cap))
+        report(f"exported {cap.asset_type} '{cap.asset_id}' [{tier}] {note} -> {os.path.basename(out)}")
+        results.append((cap.asset_type, cap.asset_id, tier))
+    report(f"Exported {len(results)} mesh(es) to {dirpath}"
+           + (f"; skipped {len(skipped)} selection(s)." if skipped else "."))
+    return len(results), results, skipped
+
+
 # --------------------------------------------------------------------------- #
 # Texture export (scene image edits -> the openwrath CLI -> a record overlay).
 #
@@ -611,6 +671,55 @@ def _register_operator():
             self.report({"INFO"}, summary)
             return {"FINISHED"}
 
+    class OPENWRATH_OT_export_selected(bpy.types.Operator):
+        """Export EVERY selected imported mesh at once to a chosen directory — one
+        ``<Type>.<id>.xml`` per mesh. For editing several sub-objects of a model (e.g. the
+        Redeemer's torso + shoulders + attachments) without exporting them one at a time.
+
+        Thin iteration over the existing per-mesh exporter: each unmodified mesh is BYTE-EXACT,
+        each edited mesh is STATED (never upgraded). Non-mesh / non-stashed selections are skipped
+        and reported; a non-identity object transform is warned (Object-Mode moves aren't exported
+        — the exporter reads local vertex coords — apply with Ctrl+A to bake them in)."""
+        bl_idname = "openwrath.export_selected"
+        bl_label = "Export OpenWrath Asset(s) — Selected"
+        bl_options = {"REGISTER"}
+
+        # Directory-select file browser (not ExportHelper's single-file picker — this writes many
+        # files into one folder). fileselect_add with filter_folder gives a folder-oriented dialog.
+        directory: StringProperty(subtype="DIR_PATH")
+        filter_folder: BoolProperty(default=True, options={"HIDDEN"})
+
+        def invoke(self, context, event):
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+
+        def execute(self, context):
+            if not self.directory:
+                self.report({"ERROR"}, "Choose a target directory to export the selected meshes into.")
+                return {"CANCELLED"}
+            objs = list(context.selected_objects)
+            if not objs:
+                self.report({"ERROR"}, "No objects selected — select the imported meshes to export.")
+                return {"CANCELLED"}
+            dirpath = bpy.path.abspath(self.directory)
+            try:
+                n, results, skipped = export_selected(
+                    dirpath, objs, report=lambda m: self.report({"INFO"}, m),
+                )
+            except Exception as e:
+                self.report({"ERROR"}, f"OpenWrath multi-export failed: {e}")
+                return {"CANCELLED"}
+            if n == 0:
+                self.report({"WARNING"},
+                            "No selected object carried an OpenWrath import stash — nothing exported "
+                            "(import a model first, then select its meshes).")
+                return {"CANCELLED"}
+            tiers = ", ".join(f"{aid} [{tier}]" for (_t, aid, tier) in results)
+            self.report({"INFO"}, f"Exported {n} mesh(es) to {dirpath}"
+                        + (f"; skipped {len(skipped)} selection(s)" if skipped else "")
+                        + f". {tiers}")
+            return {"FINISHED"}
+
     class OPENWRATH_OT_export_texture(bpy.types.Operator):
         """Edit a unit's texture in-game: save the edited base-color image(s) and author a
         LOCAL-ONLY `static_mod` record overlay via the openwrath CLI (finding 0030 route).
@@ -711,12 +820,14 @@ def _register_operator():
     def menu_func_export(self, context):
         self.layout.operator(OPENWRATH_OT_export_model.bl_idname,
                              text="OpenWrath Asset (.xml)")
+        self.layout.operator(OPENWRATH_OT_export_selected.bl_idname,
+                             text="OpenWrath Asset(s) — Selected (dir)")
         self.layout.operator(OPENWRATH_OT_export_texture.bl_idname,
                              text="OpenWrath Texture Edit (→ in-game)")
 
     return (OPENWRATH_OT_import_model, menu_func_import,
             OPENWRATH_OT_export_model, menu_func_export,
-            OPENWRATH_OT_export_texture)
+            OPENWRATH_OT_export_texture, OPENWRATH_OT_export_selected)
 
 
 _classes = []
@@ -728,8 +839,8 @@ def register():
     import bpy
     global _classes, _menu_func_import, _menu_func_export
     (imp_op, _menu_func_import, exp_op, _menu_func_export,
-     tex_op) = _register_operator()
-    _classes = [imp_op, exp_op, tex_op]
+     tex_op, exp_sel_op) = _register_operator()
+    _classes = [imp_op, exp_op, exp_sel_op, tex_op]
     for c in _classes:
         bpy.utils.register_class(c)
     bpy.types.TOPBAR_MT_file_import.append(_menu_func_import)
