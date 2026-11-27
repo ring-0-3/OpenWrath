@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Feature-COMPLETE, ZERO-EA synthetic skin W3DMesh for the comprehensive edited-reconstruction
+     gate (test_edited_reconstruction_complete.py / docs/design/mesh-reconstruction-hardening.md §B).
+     It carries, together, every per-element channel the stated-tier reconstruction must reproduce:
+         * <Vertices> + <Normals>            (positions + per-vertex normals)
+         * <VertexColors> (non-white, distinct per vertex)
+         * TWO <TexCoords> channels          (multiple UV sets — channel 1 is deliberately distinct
+                                              so the gate can tell it survived, not duplicated ch0)
+         * skinned (GeometryType="Skin") with slot-0 = the OFF-ROOT bone 1 (SPINE), slot-1 = bone 0
+           (ROOT) — so verts assemble into model space off the origin and the bone-local re-frame
+           (0036) + the >2-influence reduction (slot-0 must be preserved) are exercised after edit.
+     Bone influences here are ≤2 (the shipped/valid max); the >2 case is created at EDIT time (the
+     realistic path: a user over-paints a 3rd weight). Zero EA content: synthetic cube, empty
+     FXShader value. -->
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <W3DMesh id="ow_test_rich_mesh" GeometryType="Skin">
+    <BoundingBox><Min X="-1.0" Y="-1.0" Z="-1.0" /><Max X="1.0" Y="1.0" Z="1.0" /></BoundingBox>
+    <BoundingSphere Radius="1.7320508"><Center X="0.0" Y="0.0" Z="0.0" /></BoundingSphere>
+    <Vertices>
+      <V X="-1.0" Y="-1.0" Z="-1.0" />
+      <V X="1.0" Y="-1.0" Z="-1.0" />
+      <V X="1.0" Y="1.0" Z="-1.0" />
+      <V X="-1.0" Y="1.0" Z="-1.0" />
+      <V X="-1.0" Y="-1.0" Z="1.0" />
+      <V X="1.0" Y="-1.0" Z="1.0" />
+      <V X="1.0" Y="1.0" Z="1.0" />
+      <V X="-1.0" Y="1.0" Z="1.0" />
+    </Vertices>
+    <Normals>
+      <N X="-0.5773503" Y="-0.5773503" Z="-0.5773503" />
+      <N X="0.5773503" Y="-0.5773503" Z="-0.5773503" />
+      <N X="0.5773503" Y="0.5773503" Z="-0.5773503" />
+      <N X="-0.5773503" Y="0.5773503" Z="-0.5773503" />
+      <N X="-0.5773503" Y="-0.5773503" Z="0.5773503" />
+      <N X="0.5773503" Y="-0.5773503" Z="0.5773503" />
+      <N X="0.5773503" Y="0.5773503" Z="0.5773503" />
+      <N X="-0.5773503" Y="0.5773503" Z="0.5773503" />
+    </Normals>
+    <VertexColors>
+      <C R="0.10" G="0.20" B="0.30" A="1.0" />
+      <C R="0.90" G="0.20" B="0.30" A="1.0" />
+      <C R="0.90" G="0.80" B="0.30" A="1.0" />
+      <C R="0.10" G="0.80" B="0.30" A="1.0" />
+      <C R="0.10" G="0.20" B="0.70" A="1.0" />
+      <C R="0.90" G="0.20" B="0.70" A="1.0" />
+      <C R="0.90" G="0.80" B="0.70" A="1.0" />
+      <C R="0.10" G="0.80" B="0.70" A="1.0" />
+    </VertexColors>
+    <TexCoords>
+      <T X="0.0" Y="0.0" />
+      <T X="1.0" Y="0.0" />
+      <T X="1.0" Y="1.0" />
+      <T X="0.0" Y="1.0" />
+      <T X="0.0" Y="0.0" />
+      <T X="1.0" Y="0.0" />
+      <T X="1.0" Y="1.0" />
+      <T X="0.0" Y="1.0" />
+    </TexCoords>
+    <TexCoords>
+      <T X="0.50" Y="0.60" />
+      <T X="0.51" Y="0.61" />
+      <T X="0.52" Y="0.62" />
+      <T X="0.53" Y="0.63" />
+      <T X="0.54" Y="0.64" />
+      <T X="0.55" Y="0.65" />
+      <T X="0.56" Y="0.66" />
+      <T X="0.57" Y="0.67" />
+    </TexCoords>
+    <BoneInfluences>
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+      <I Weight="0.7" Bone="1" />
+    </BoneInfluences>
+    <BoneInfluences>
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+    </BoneInfluences>
+    <Triangles>
+      <T><V>0</V><V>1</V><V>2</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-1.0</Dist></T>
+      <T><V>0</V><V>2</V><V>3</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-1.0</Dist></T>
+      <T><V>5</V><V>4</V><V>7</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>1.0</Dist></T>
+      <T><V>5</V><V>7</V><V>6</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>0</V><V>3</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>3</V><V>7</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>5</V><V>6</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>6</V><V>2</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>5</V><V>1</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>1</V><V>0</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>3</V><V>2</V><V>6</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>3</V><V>6</V><V>7</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>1.0</Dist></T>
+    </Triangles>
+    <FXShader ShaderName="ObjectsGDI.fx" TechniqueName="" TechniqueIndex="0">
+      <Constants>
+        <Texture Name="DiffuseTexture"><Value></Value></Texture>
+      </Constants>
+    </FXShader>
+  </W3DMesh>
+</AssetDeclaration>

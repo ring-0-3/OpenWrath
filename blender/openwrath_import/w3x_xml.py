@@ -509,6 +509,12 @@ _MESH_GEOMETRY_TAGS = (
     "VertexColors", "BoneInfluences", "Triangles",
 )
 
+# W3DMesh stores AT MOST this many bone influences per vertex: ``BoneInfluences`` has
+# maxOccurs=2 in schemas/kw/xsd/AssetTypeW3D.xsd — a vertex references at most two bones.
+# This is the format authority for the 2-bone limit (invariant 3); the edited reconstruction
+# reduces a >2-weight vertex to this bound (``_reduce_influences``) so the compiler accepts it.
+MAX_BONE_INFLUENCES = 2
+
 
 @dataclass
 class Node:
@@ -648,11 +654,17 @@ def _mesh_geometry_nodes(geo: "MeshGeometry") -> list[Node]:
         out.append(Node("TexCoords",
                         children=[Node("T", {"X": _fnum(u), "Y": _fnum(v)}) for (u, v) in chan]))
     # One <BoneInfluences> channel per influence slot (channel c = the c-th slot of each vertex).
-    nchan = max((len(geo.influences[v]) for v in range(geo.vertex_count)), default=0)
+    # W3DMesh allows at most MAX_BONE_INFLUENCES channels (schema maxOccurs=2); a vertex carrying
+    # more than that (a user over-painted a 3rd+ weight in Blender) is reduced to the bound by
+    # _reduce_influences BEFORE emission, and nchan is clamped so this path can NEVER emit an
+    # invalid >2-channel mesh the compiler would reject. slot[0] (the position-reference bone,
+    # finding 0036) is preserved as channel 0 by the reduction.
+    reduced = [_reduce_influences(geo.influences[v]) for v in range(geo.vertex_count)]
+    nchan = min(max((len(s) for s in reduced), default=0), MAX_BONE_INFLUENCES)
     for c in range(nchan):
         inf_nodes = []
         for v in range(geo.vertex_count):
-            slot = geo.influences[v]
+            slot = reduced[v]
             bone, weight = slot[c] if c < len(slot) else (0, 0.0)
             inf_nodes.append(Node("I", {"Weight": _fnum(weight), "Bone": str(bone)}))
         out.append(Node("BoneInfluences", children=inf_nodes))
@@ -672,6 +684,34 @@ def _mesh_geometry_nodes(geo: "MeshGeometry") -> list[Node]:
         ]))
     out.append(Node("Triangles", children=tri_nodes))
     return out
+
+
+def _reduce_influences(slot: list[tuple[int, float]]) -> list[tuple[int, float]]:
+    """Reduce one vertex's ``(bone, weight)`` influences to the W3DMesh format limit of
+    :data:`MAX_BONE_INFLUENCES` (``BoneInfluences`` maxOccurs=2 — a vertex references AT MOST two
+    bones). W3D cannot store more; an unreduced emit produces >2 ``<BoneInfluences>`` channels and
+    the compiler REJECTS the mesh. This arises only from EDITING (a shipped mesh has ≤2; a user
+    over-paints a 3rd+ weight in Blender).
+
+    ``slot[0]`` is PRESERVED as channel 0 — it is the position-reference bone the exporter
+    disassembled the vertex against (finding 0036); dropping or displacing it would make the engine
+    re-place the vertex in the WRONG bone's frame (the 0036 double-transform class). The remaining
+    kept slot is the HIGHEST-weight of the rest. Kept weights are renormalized to preserve the
+    vertex's original TOTAL weight (a mesh whose weights summed to 1 still sums to 1). STATED-TIER:
+    a >2-weight vertex cannot round-trip byte-exact — this is a lossy, honest reduction, never
+    reported byte-exact. A ≤2-influence vertex is returned unchanged (identity for every shipped
+    mesh / the byte-exact path)."""
+    if len(slot) <= MAX_BONE_INFLUENCES:
+        return slot
+    ref = slot[0]
+    rest = sorted(slot[1:], key=lambda bw: -bw[1])
+    kept = [ref] + rest[:MAX_BONE_INFLUENCES - 1]
+    total_before = sum(w for _, w in slot)
+    total_kept = sum(w for _, w in kept)
+    if total_kept > 0.0:
+        scale = total_before / total_kept
+        kept = [(b, w * scale) for b, w in kept]
+    return kept
 
 
 def _triangle_plane(p0: "Vec3", p1: "Vec3", p2: "Vec3") -> tuple["Vec3", float]:

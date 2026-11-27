@@ -158,6 +158,31 @@ def compare_mesh_geometry(obj: bpy.types.Object, geo: wx.MeshGeometry) -> tuple[
 # Edited-path reconstruction (stated tier)
 # --------------------------------------------------------------------------- #
 
+def _order_reference_first(infl: list, ref: Optional[int]) -> list:
+    """Order one vertex's ``(bone, weight)`` influences so the POSITION-REFERENCE bone (``ref``,
+    channel 0 — the frame the position is disassembled against, finding 0036) comes first, then the
+    rest by descending weight.
+
+    Why: the engine re-places a skinned vertex via its channel-0 bone, so the emitted slot-0 MUST be
+    the same bone the exporter disassembled the vertex against, or the vertex lands in the wrong
+    frame (the 0036 class). Blender's vertex-group order does NOT guarantee that, and the >2-influence
+    reduction (:func:`w3x_xml._reduce_influences`) keeps channel 0 — so a wrong channel-0 would also
+    drop/displace the reference bone.
+
+    If ``ref`` is absent from the live influences — a weight-0 "ghost" slot-0 that the live readback
+    drops (the Redeemer foot stores its position in a weight-0 bone) — it is reproduced as a weight-0
+    channel-0, so the emitted frame still matches the disassembly and the live deform bone keeps its
+    weight in a later slot. This mirrors the shipped ghost-reference pattern. ``ref is None`` (no
+    reference known / unskinned) falls back to weight-descending order."""
+    if ref is None:
+        return sorted(infl, key=lambda bw: -bw[1])
+    head = [bw for bw in infl if bw[0] == ref]
+    tail = sorted((bw for bw in infl if bw[0] != ref), key=lambda bw: -bw[1])
+    if not head:
+        head = [(ref, 0.0)]
+    return head + tail
+
+
 def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
                    source_index: Optional[list] = None,
                    blender_vcount: Optional[int] = None) -> wx.MeshGeometry:
@@ -194,23 +219,36 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
 
     # Drive the inverse by the frames the IMPORTER placed by (the ORIGINAL stashed influences,
     # which carry the weight-0 slot-0 "ghost" the live readback drops). The edited reconstruction
-    # SPLITS vertices at UV/normal seams (finding 0037), so the output vertex count no longer
+    # SPLITS vertices at UV/colour seams (finding 0037), so the output vertex count no longer
     # matches the stash 1:1; ``source_index`` maps each split vertex back to its original Blender
-    # (== original W3D) vertex, so we look up its original influences by source index. This keeps
-    # the 0036 re-framing exact per split vertex — all copies of a seam vertex share the source
-    # vertex's slot-0 reference bone. We can only trust that alignment while no structural
-    # add/remove happened (the pre-split Blender vertex count still equals the stash's); otherwise
-    # fall back to the live influences (stated tier either way).
+    # (== original W3D) vertex, so we look up its original influences by source index — PER VERTEX,
+    # bounds-checked: each ORIGINAL vertex (``src < stash count``) uses its stashed influences, so the
+    # 0036 re-framing stays exact per split vertex even when the edit ADDED geometry (new vertices,
+    # ``src >= stash count``, fall back to their live influences — stated tier). This per-source
+    # alignment replaces a former all-or-nothing ``count == count`` guard that disabled stash framing
+    # for the WHOLE mesh the moment one vertex was added — which would have re-broken 0036 for every
+    # existing vertex of any add-geometry edit.
     orig_cap = read_capture(obj.data)
     orig_geo = wx.mesh_geometry_from_capture(orig_cap) if orig_cap is not None else None
-    framed = live_geo
-    if (orig_geo is not None and source_index is not None and blender_vcount is not None
-            and orig_geo.vertex_count == blender_vcount):
-        framed_infl = [orig_geo.influences[source_index[i]] for i in range(live_geo.vertex_count)]
-        framed = replace(live_geo, influences=framed_infl)
-    elif orig_geo is not None and source_index is None and orig_geo.vertex_count == live_geo.vertex_count:
-        # Legacy (non-split) caller: align the stash influences by vertex index directly.
-        framed = replace(live_geo, influences=orig_geo.influences)
+    framed_infl = list(live_geo.influences)
+    if orig_geo is not None and source_index is not None:
+        for i in range(live_geo.vertex_count):
+            src = source_index[i]
+            if src is not None and 0 <= src < orig_geo.vertex_count:
+                framed_infl[i] = orig_geo.influences[src]
+    elif (orig_geo is not None and source_index is None
+          and orig_geo.vertex_count == live_geo.vertex_count):
+        framed_infl = list(orig_geo.influences)  # legacy (non-split) caller: index-aligned
+    framed = replace(live_geo, influences=framed_infl)
+
+    # Emit each vertex's influences with its position-reference bone (slot 0) FIRST, matching the
+    # frame the position is disassembled against below — see :func:`_order_reference_first`.
+    skinned = any(framed.influences)
+    reordered = []
+    for i in range(live_geo.vertex_count):
+        ref = (sb.reference_bone(framed, i, bone_index)
+               if (skinned and framed.influences[i]) else None)
+        reordered.append(_order_reference_first(list(live_geo.influences[i]), ref))
 
     # Capture the assembled MODEL-space positions BEFORE disassembly — the W3D bounding
     # box/sphere are model-space bounds and must be recomputed from these, not from the
@@ -226,6 +264,7 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
         position_channels=[new_pos] + list(live_geo.position_channels[1:]),
         normal_channels=(([new_norm] + list(live_geo.normal_channels[1:]))
                          if new_norm is not None else live_geo.normal_channels),
+        influences=reordered,
         model_space_positions=model_space,
     )
 
@@ -255,9 +294,12 @@ def live_mesh_geometry(obj: bpy.types.Object) -> wx.MeshGeometry:
     normals = None
     if rb["normals"] is not None:
         normals = [tuple(n) if n is not None else (0.0, 0.0, 1.0) for n in rb["normals"]]
-    uvs = None
-    if rb["uvs"] is not None:
-        uvs = [tuple(u) if u is not None else (0.0, 0.0) for u in rb["uvs"]]
+    # Every UV channel (a W3DMesh may carry >1 <TexCoords> set — schema maxOccurs=unbounded); the
+    # split readback returns one per-vertex list per Blender UV layer, so a secondary UV set is no
+    # longer dropped (previously only uv_layers[0] was read and emitted).
+    uv_channels = []
+    for chan in (rb.get("uv_channels") or []):
+        uv_channels.append([tuple(u) if u is not None else (0.0, 0.0) for u in chan])
     colors = rb["colors"]
     name_to_id = _group_name_to_bone_id(obj)  # real bone name -> id (importer's own map)
     influences: list[list[tuple[int, float]]] = [[] for _ in range(vcount)]
@@ -280,7 +322,7 @@ def live_mesh_geometry(obj: bpy.types.Object) -> wx.MeshGeometry:
         vertex_count=vcount,
         position_channels=[positions],
         normal_channels=[normals] if normals else [],
-        uv_channels=[uvs] if uvs else [],
+        uv_channels=uv_channels,
         colors=colors,
         influences=influences,
         triangles=[tuple(t) for t in rb["triangles"]],

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Feature-complete edited-reconstruction gate model: binds the skinned ow_test_rich_mesh onto
+       the off-root ow_test_rich_skel skeleton, so the importer assembles it into model space (off the
+       origin) and names its skin vertex groups after the REAL bones (ROOT/SPINE/ARM) — the exact
+       full-model shape findings 0035/0036 require. -->
+  <W3DContainer id="ow_test_rich_model" Hierarchy="ow_test_rich_skel">
+    <SubObject BoneIndex="1" SubObjectID="rich">
+      <RenderObject><Mesh>ow_test_rich_mesh</Mesh></RenderObject>
+    </SubObject>
+  </W3DContainer>
+</AssetDeclaration>

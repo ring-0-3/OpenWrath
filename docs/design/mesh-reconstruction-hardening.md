@@ -1,7 +1,16 @@
 # Plan: harden the Blender edited-mesh (stated-tier) reconstruction
 
-**Status:** Plan · 2026-11-27. Written after a night of reactive, symptom-by-symptom fixes to the edited-mesh export
-path. The goal of this plan is to **stop the whack-a-mole** and make the reconstruction correct by *systematic audit*,
+**Status:** Plan · 2026-11-27. §A (audit) + §B (one comprehensive gate) **EXECUTED** — see finding
+**[0039](../findings/0039-blender-edited-mesh-feature-complete-gate-plus-multi-uv-and-over2-influence-fixes.md)**.
+The authority gate is `blender/tests/test_edited_reconstruction_complete.py` (run_tests.sh gate 14). It revealed and
+**FIXED** two previously-undetected gaps — **multiple UV channels** (import + export dropped all but `uv_layers[0]`)
+and **>2 bone influences** (emitted invalid >2-channel XML the compiler rejects; now reduced to the 2-bone format
+limit with the reference bone kept in slot 0). The audit's deeper items (normal/hard-edge seams, Tangents/Binormals,
+AABTree, degenerate faces, multi-material/FXShader desync) are **honestly bounded** in the gate (labelled `BOUND`,
+never greened) and in 0039. Full suite 14/14 green on Blender 5.2.0 LTS. The §C discipline and the "separate larger
+effort" (skeleton authoring) remain future work. (Original plan text below, kept for provenance.)
+
+The goal of this plan is to **stop the whack-a-mole** and make the reconstruction correct by *systematic audit*,
 not by waiting for the next in-game test to reveal the next gap.
 
 ## What happened (context)

@@ -343,11 +343,15 @@ def build_mesh(mesh: wx.MeshGeometry,
     # Stash the verbatim authoring capture on the mesh datablock (survives .blend reload).
     stash_capture(me, capture)
 
-    # --- UVs (channel 0; feed Y straight — the decoder already undid the V-flip) ---
-    if mesh.uvs:
-        uvl = me.uv_layers.new(name="UVMap")
+    # --- UVs (ALL channels; feed Y straight — the decoder already undid the V-flip) ---
+    # W3DMesh may carry >1 TexCoords set (schema maxOccurs=unbounded); build one Blender UV
+    # layer per channel so a multi-UV mesh round-trips (the exporter re-reads every layer in
+    # readback_mesh_split). The first layer keeps the name "UVMap" (the active/base-colour layer
+    # the self-consistency gate + materials sample); extra layers are "UVMap.NNN".
+    for ci, chan in enumerate(mesh.uv_channels):
+        uvl = me.uv_layers.new(name="UVMap" if ci == 0 else f"UVMap.{ci:03d}")
         for loop in me.loops:
-            uvl.data[loop.index].uv = mesh.uvs[loop.vertex_index]
+            uvl.data[loop.index].uv = chan[loop.vertex_index]
 
     # --- vertex colours (per-vertex POINT domain) ---
     if mesh.colors:
@@ -501,6 +505,11 @@ def readback_mesh_split(obj: bpy.types.Object) -> dict:
     per-vertex normal handling the proven byte-exact-detection readback uses); this keeps normals
     correct for the common case without inventing an arbitrary noise threshold.
 
+    **Multiple UV channels.** The split key spans EVERY ``me.uv_layers`` layer (not just layer 0),
+    so a seam in a *secondary* UV set also duplicates the vertex, and ``uv_channels`` returns one
+    per-split-vertex list per layer — the exporter emits one ``<TexCoords>`` per channel. ``uvs``
+    (channel 0 only) is kept for the per-vertex callers that predate multi-channel support.
+
     Returns the same per-vertex shape as :func:`readback_mesh`, but indexed by SPLIT vertex, plus:
       * ``source_index`` — split vertex -> original Blender vertex index. Positions and bone
         influences are carried from the SOURCE vertex (a split changes only the per-corner
@@ -520,15 +529,19 @@ def readback_mesh_split(obj: bpy.types.Object) -> dict:
     me = obj.data
     me.calc_loop_triangles()
 
-    uvl = me.uv_layers[0] if me.uv_layers else None
+    # ALL UV layers (a W3DMesh may carry >1 TexCoords set; the importer builds one layer per
+    # channel). The split key spans EVERY layer so a seam in any channel duplicates the vertex,
+    # and the exporter re-emits one <TexCoords> per layer (finding: multi-UV channels preserved).
+    uvls = list(me.uv_layers)
     cn = _corner_normals_accessor(obj)
     # Colours are POINT (per-vertex — the importer's domain) or CORNER (per-loop) domain; read
     # per-corner only in the CORNER case so a user-authored corner-colour seam also splits.
     ca = me.color_attributes[0] if me.color_attributes else None
     color_is_corner = ca is not None and ca.domain == "CORNER"
 
-    def corner_uv(li):
-        return tuple(uvl.data[li].uv) if uvl is not None else None
+    def corner_uvs(li):
+        """Per-layer (u, v) tuple for one loop — the full multi-channel UV key / value."""
+        return tuple(tuple(uvl.data[li].uv) for uvl in uvls) if uvls else None
 
     def corner_normal(li):
         return tuple(cn[li].vector) if cn is not None else None
@@ -548,22 +561,23 @@ def readback_mesh_split(obj: bpy.types.Object) -> dict:
     key_to_new: dict = {}
     source_index: list[int] = []
     positions: list = []
-    uvs_out = [] if uvl is not None else None
+    # One output list per UV layer (channel-aligned to me.uv_layers), each a per-split-vertex (u,v).
+    uv_channels_out: list[list] = [[] for _ in uvls] if uvls else []
     normals_out = [] if cn is not None else None
     colors_out = [] if ca is not None else None
 
-    def emit(vi, uv, col, nrm):
-        """Register a split vertex for the (source vertex, uv, colour) key; the NORMAL is not part
-        of the key — the first corner to create this split sets its carried normal."""
-        key = (vi, uv, col)
+    def emit(vi, uvk, col, nrm):
+        """Register a split vertex for the (source vertex, multi-UV, colour) key; the NORMAL is not
+        part of the key — the first corner to create this split sets its carried normal."""
+        key = (vi, uvk, col)
         nv = key_to_new.get(key)
         if nv is None:
             nv = len(source_index)
             key_to_new[key] = nv
             source_index.append(vi)
             positions.append(tuple(me.vertices[vi].co))
-            if uvs_out is not None:
-                uvs_out.append(uv)
+            for ci in range(len(uv_channels_out)):
+                uv_channels_out[ci].append(uvk[ci] if uvk is not None else None)
             if colors_out is not None:
                 colors_out.append(col)
             if normals_out is not None:
@@ -578,13 +592,13 @@ def readback_mesh_split(obj: bpy.types.Object) -> dict:
             emit(vi, None, None, None)
             continue
         for li in lis:
-            emit(vi, corner_uv(li), corner_color(li, vi), corner_normal(li))
+            emit(vi, corner_uvs(li), corner_color(li, vi), corner_normal(li))
 
     triangles: list = []
     for lt in me.loop_triangles:
         tri = []
         for li, vi in zip(lt.loops, lt.vertices):
-            tri.append(key_to_new[(vi, corner_uv(li), corner_color(li, vi))])
+            tri.append(key_to_new[(vi, corner_uvs(li), corner_color(li, vi))])
         triangles.append(tuple(tri))
 
     # Bone influences per SOURCE vertex (group name -> weight), then carried onto each split copy.
@@ -598,7 +612,10 @@ def readback_mesh_split(obj: bpy.types.Object) -> dict:
         "source_index": source_index,
         "positions": positions,
         "normals": normals_out,
-        "uvs": uvs_out,
+        # uv_channels: one list per UV layer (channel-aligned); uvs: channel 0 only, kept for
+        # the per-vertex callers (the UV-seam gate) that predate multi-channel support.
+        "uv_channels": uv_channels_out,
+        "uvs": uv_channels_out[0] if uv_channels_out else None,
         "colors": colors_out,
         "influences": influences,   # per split vertex: {group_name: weight}
         "triangles": triangles,
