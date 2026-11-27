@@ -462,6 +462,46 @@ def export_textures(project, materials, *, ow_cmd, stream=None, solid=None, out_
             f"Stated-tier — in-game render is the only acceptance.")
 
 
+def _project_mod_name(project) -> str:
+    """The mod's activate-name — its ``[mod] name`` from the project's own mod.toml (the manifest the
+    texture-override scaffold writes), falling back to the dir basename. Reading the project's OWN toml
+    is not forking EA/stream knowledge; it's how ``mod activate`` identifies the installed Mods/<name>."""
+    import tomllib
+    name = os.path.basename(os.path.normpath(str(project)))
+    toml = os.path.join(str(project), "mod.toml")
+    try:
+        with open(toml, "rb") as fh:
+            return tomllib.load(fh).get("mod", {}).get("name", name) or name
+    except (OSError, ValueError):            # missing/unparseable toml -> dir-name fallback
+        return name
+
+
+def send_texture_to_game(project, *, ow_cmd, force=False, report=print) -> str:
+    """Package + activate an authored texture-override project IN ONE STEP — the proven 0031 chain:
+    ``openwrath mod build-local <project> --install`` then ``openwrath mod activate <name>``. The CLI owns
+    all overlay/SkuDef work (invariant 3); this only sequences the two EXISTING commands and relays each
+    step's output. STATED-TIER (finding 0030/0031): a record overlay changes stream identity — the in-game
+    render is the only acceptance, and it is NOT inherently C&C-Online/replay-safe. Close Kane's Wrath
+    first (the CLI refuses while it is running unless ``force``)."""
+    name = _project_mod_name(project)
+    steps = [(["mod", "build-local", str(project), "--install"], "build-local --install"),
+             (["mod", "activate", name], f"activate {name}")]
+    if force:
+        steps[0][0].append("--force")
+        steps[1][0].append("--force")
+    for args, label in steps:
+        report(f"→ openwrath {label} …")
+        proc = cli.run_openwrath(ow_cmd, args)
+        for ln in ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines():
+            report(ln)
+        if proc.returncode != 0:
+            raise cli.DecompileError(
+                f"`openwrath {label}` failed (rc={proc.returncode}). See the log above. "
+                f"(Is Kane's Wrath running? Close it, or enable Force.)")
+    return (f"Sent to game: built + installed + activated '{name}'. STATED-TIER — launch KW on a STANDARD "
+            f"map to accept it; the render is the only oracle. Turn off: openwrath mod deactivate {name}.")
+
+
 # --------------------------------------------------------------------------- #
 # Blender operator + menu
 # --------------------------------------------------------------------------- #
@@ -535,7 +575,15 @@ def _register_operator():
         An *unmodified* imported mesh round-trips BYTE-EXACT (the stash the importer wrote
         onto the datablock recompiles to the shipped bytes); an *edited* mesh is exported as
         a stated-tier ("loads + renders") reconstruction, never claimed byte-exact. The
-        exporter reports which tier it used."""
+        exporter reports which tier it used.
+
+        DELIBERATELY NO "Send to game" chain here (unlike the texture operator): a mesh edit's
+        WRITE path is verified (0025 packer + 0028 round-trip gate), but in-game acceptance of an
+        edited/new mesh has NEVER been proven — there is no mesh analogue of finding 0031. A
+        one-click mesh→in-game button would ship an unverified capability and imply parity with the
+        texture loop. GATE: prove the mesh-edit→in-game loop decidably and write it up as a finding
+        first; only then wire a button (EXPERIMENTAL-labelled until that finding lands). See ROADMAP
+        item 7.5."""
         bl_idname = "openwrath.export_model"
         bl_label = "Export OpenWrath Asset"
         bl_options = {"REGISTER"}
@@ -605,6 +653,20 @@ def _register_operator():
                         "Blank = encode the real edited image.",
             default="",
         )
+        send_to_game: BoolProperty(
+            name="Send to game (build + activate)",
+            description="After authoring the override, run the proven 0031 chain: mod build-local "
+                        "--install, then mod activate — so the edit is live in-game in one click. "
+                        "STATED-TIER: the in-game render is the only acceptance, and a record overlay "
+                        "is NOT inherently C&C-Online/replay-safe. Close Kane's Wrath first.",
+            default=False,
+        )
+        force: BoolProperty(
+            name="Force (game running)",
+            description="Pass --force to build/activate even if Kane's Wrath appears to be running "
+                        "(normally refused). Only when Send to game is on.",
+            default=False,
+        )
 
         def invoke(self, context, event):
             return context.window_manager.invoke_props_dialog(self, width=480)
@@ -619,9 +681,10 @@ def _register_operator():
             else:
                 import bpy as _bpy
                 mats = list(_bpy.data.materials)
+            project = bpy.path.abspath(self.project)
             try:
                 summary = export_textures(
-                    bpy.path.abspath(self.project), mats, ow_cmd=ow_cmd,
+                    project, mats, ow_cmd=ow_cmd,
                     stream=self.stream or None, solid=self.solid or None,
                     report=lambda m: self.report({"INFO"}, m),
                 )
@@ -629,6 +692,16 @@ def _register_operator():
                 self.report({"ERROR"}, f"OpenWrath texture export failed: {e}")
                 return {"CANCELLED"}
             self.report({"INFO"}, summary)
+            if self.send_to_game:
+                try:
+                    sent = send_texture_to_game(
+                        project, ow_cmd=ow_cmd, force=self.force,
+                        report=lambda m: self.report({"INFO"}, m),
+                    )
+                except Exception as e:
+                    self.report({"ERROR"}, f"Send to game failed: {e}")
+                    return {"CANCELLED"}
+                self.report({"INFO"}, sent)
             return {"FINISHED"}
 
     def menu_func_import(self, context):
@@ -661,11 +734,16 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.TOPBAR_MT_file_import.append(_menu_func_import)
     bpy.types.TOPBAR_MT_file_export.append(_menu_func_export)
+    # The in-Blender asset browser (search → one-click import) — a thin front-end over the CLI --json seam.
+    from . import browser
+    browser.register()
 
 
 def unregister():
     import bpy
     global _classes, _menu_func_import, _menu_func_export
+    from . import browser
+    browser.unregister()
     if _menu_func_import is not None:
         bpy.types.TOPBAR_MT_file_import.remove(_menu_func_import)
     if _menu_func_export is not None:

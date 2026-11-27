@@ -14,6 +14,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -805,6 +806,404 @@ def test_mod_deactivate_all_restores_pristine_skudef():
         assert sku.read_text() == pristine
     finally:
         ow.read_config, ow.game_running = saved_rc, saved_gr
+
+
+# --- modkit reliability batch 1: legible errors + correct mod check (D1/D2/D3) -----------
+# Provenance: the compiler-failure expected values come from a REAL failing compile captured once
+# (modkit/tests/fixtures/compile_fail_formatexception.*, a BinaryAssetBuilder run on an EA SDK asset,
+# paths anonymized) — ground truth, not "what the code prints". The severity rule is tested against the
+# format + the proven-working override structure (the hitscan/fastbuild overlay, which builds and runs
+# in-game per findings 0017/0031), with a negative control for each downgrade.
+
+FIXTURES = HERE / "fixtures"
+
+
+class _FakeProc:
+    """A stand-in for a completed subprocess result (what _compiler_error consumes)."""
+    def __init__(self, stdout="", stderr=""):
+        self.stdout, self.stderr = stdout, stderr
+
+
+def _load_compile_fixture():
+    out = (FIXTURES / "compile_fail_formatexception.stdout.txt").read_text(encoding="utf-8")
+    err = (FIXTURES / "compile_fail_formatexception.stderr.txt").read_text(encoding="utf-8")
+    return out, err
+
+
+def test_compiler_error_surfaces_real_cause_and_asset():
+    """D1(i): the shared extractor leads with the REAL cause (the FormatException), not the benign Mvp.Xml/
+    ExpressionEvaluator startup notices or the art 'Treating it as empty' lines, and names the asset in
+    flight (Type:Instance + file). Expected substrings are ground truth from the captured compile."""
+    out, err = _load_compile_fixture()
+    msg = ow._compiler_error(_FakeProc(out, err))
+    assert "System.FormatException" in msg                       # the real cause leads
+    assert "GameObject:MG_NOD_DisruptionGenerator" in msg        # the asset in flight is named
+    assert "MG_NOD_DisruptionGenerator.xml" in msg               # and its source file
+    # benign startup noise must NOT be surfaced as the cause:
+    assert "XIncludingReader" not in msg and "Could not load ExpressionEvaluator" not in msg
+    assert "Treating it as empty" not in msg
+
+
+def test_error_lines_filters_benign_and_skips_dangling_warnings():
+    """D1(ii): benign-only output yields NO error. And a dangling-ref line (emitted by the compiler as a
+    *Warning:*, verified in AssetDeclarationDocument.TraceWarning) is NOT captured by _error_lines — so the
+    scope-driven dangling-ref severity (finding 0015) is never bypassed by the generic error path."""
+    out, _ = _load_compile_fixture()
+    benign = "\n".join(l for l in out.splitlines()
+                       if any(b in l for b in ow._BENIGN_DIAG) or "started" in l or "Loading" in l)
+    assert ow._error_lines(benign) == []                         # benign-only -> no error
+    # a real dangling-ref warning line must not be mistaken for an error:
+    dang = "[00:00:01.0] Warning: Unknown asset 'AttributeModifier:Foo' referenced from 'GameObject:Bar'"
+    assert ow._error_lines(dang) == []
+    # exactly one real error in the whole captured compile (the FormatException):
+    assert len(ow._error_lines(out)) == 1
+
+
+def test_compiler_error_unstructured_falls_back_to_nonempty_tail():
+    """D1(iii): output with no structured error line still returns a non-empty bounded tail — output is
+    never silently hidden, we just can't lead with a cause."""
+    noise = "progress... " * 400
+    msg = ow._compiler_error(_FakeProc(noise, ""))
+    assert msg and msg.strip()                                   # never empty
+    assert ow._compiler_error(_FakeProc("", "")) == "(subprocess produced no output)"
+
+
+def test_base_inherited_downgrade_rule_with_negative_controls():
+    """D3a/D3b: the fault-attribution rule that kills the false positives WITHOUT loosening the check.
+    POSITIVE (false positives that must become warnings): an inheritFrom override whose body does not name
+    the flagged thing — an EA base unnamed module, or a dangling ref inherited from the base.
+    NEGATIVE CONTROLS (must still be errors): a fresh/REPLACE declaration (no inheritFrom) with its own
+    unnamed module; an inheritFrom override that itself authors the module/ref; a user's own dangling ref.
+    Provenance: the real fastbuild override shape + the rule (format)."""
+    fastbuild = '<GameObject id="GDIPowerPlant" inheritFrom="GDIPowerPlant" BuildTime="1" BuildCost="0" />'
+    # false positives -> inherited (downgrade to warn):
+    assert ow._is_base_inherited(fastbuild, "StructureUnpackUpdate") is True
+    assert ow._is_base_inherited(fastbuild, "OCL_NODVeinDetonationTrigger") is True
+    # a GameObject the user doesn't declare at all -> not the user's fault -> inherited:
+    assert ow._is_base_inherited(None, "StructureUnpackUpdate") is True
+    # NEGATIVE CONTROL 1: fresh (REPLACE) asset with its OWN unnamed module -> real error:
+    fresh = '<GameObject id="New"><Behaviors><StructureUnpackUpdate TimeToUnpack="1"/></Behaviors></GameObject>'
+    assert ow._is_base_inherited(fresh, "StructureUnpackUpdate") is False
+    # NEGATIVE CONTROL 2: inheritFrom override that itself authors the module -> real error:
+    authored = '<GameObject id="X" inheritFrom="X"><Behaviors><StructureUnpackUpdate/></Behaviors></GameObject>'
+    assert ow._is_base_inherited(authored, "StructureUnpackUpdate") is False
+    # NEGATIVE CONTROL 3: a user's own dangling reference in a fresh asset -> real error:
+    usermade = '<GameObject id="X"><WeaponSet Weapon="TotallyFakeWeapon"/></GameObject>'
+    assert ow._is_base_inherited(usermade, "TotallyFakeWeapon") is False
+
+
+def test_declared_block_text_reuses_toplevel_extractor():
+    """_declared_block_text returns the user's own block for an id (via the shared _find_toplevel_block),
+    and None when the id isn't declared here — the input to the fault-attribution rule above."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-blk-"))
+    src = tmp / "s.xml"
+    src.write_text('<?xml version="1.0"?>\n<AssetDeclaration xmlns="uri:ea.com:eala:asset">\n'
+                   '\t<GameObject id="GDIPowerPlant" inheritFrom="GDIPowerPlant" BuildTime="1" />\n'
+                   '</AssetDeclaration>\n', encoding="utf-8")
+    blk = ow._declared_block_text(src, "GDIPowerPlant")
+    assert blk and "inheritFrom=" in blk and "BuildTime" in blk
+    assert ow._declared_block_text(src, "NotDeclaredHere") is None
+
+
+def test_parse_xml_tolerates_double_dash_comment_and_names_malformed():
+    """D3c: a '--' inside an XML comment — which the compiler tolerates — must NOT abort the modkit with a
+    bare ParseError. _parse_xml tolerates it (strips comments and retries); a GENUINELY malformed file
+    still fails, but with a named, actionable error (file:line:col + hint), never a bare stack."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-xml-"))
+    dashed = tmp / "dashed.xml"
+    dashed.write_text('<?xml version="1.0"?>\n<AssetDeclaration xmlns="uri:ea.com:eala:asset">\n'
+                      '  <!-- fastbuild -- lowers cost -- test -->\n'
+                      '  <WeaponTemplate id="Foo" inheritFrom="Foo" />\n</AssetDeclaration>\n',
+                      encoding="utf-8")
+    assert ow.declared_overrides(dashed) == ["Foo"]              # tolerated, not aborted
+    bad = tmp / "bad.xml"
+    bad.write_text('<?xml version="1.0"?>\n<AssetDeclaration><Unclosed></AssetDeclaration>\n', encoding="utf-8")
+    try:
+        ow.declared_overrides(bad)
+        assert False, "expected SystemExit on genuinely malformed XML"
+    except SystemExit as e:
+        text = str(e)
+        assert "bad.xml" in text and ":2:" in text               # named file + position
+        assert "hint" in text.lower()                            # actionable hint, not a bare stack
+
+
+def test_actionable_hint_suggests_joinaction_for_duplicate_module():
+    """A genuine same-name module collision ('has 2 modules with the same name', from GameObjectVerifier) gets
+    an appended, actionable `xai:joinAction` hint; unrelated errors get nothing. Provenance: the compiler
+    source's message string. The hint is purely additive — _check_sources appends it to the error, never
+    changing severity. (A plain duplicate *id* usually merges by id — finding 0001 — so this fires only on a
+    real collision the joiner can't merge, where joinAction is exactly the fix.)"""
+    collide = "GameObject GDIFoo has 2 modules with the same name ModuleTag_Draw in file src/Foo.xml"
+    hint = ow._actionable_hint(collide)
+    assert 'joinAction="Replace"' in hint and '"Remove"' in hint
+    assert ow._actionable_hint("Some unrelated schema error: bad field") == ""
+
+
+def test_parse_xml_non_strict_returns_none_instead_of_aborting():
+    """strict=False (optional/unreadable files, e.g. a StringHashes table) returns None rather than SystemExit,
+    while still tolerating `--`-in-comment; strict=True (the default) aborts with a named error. Both policies
+    share ONE parser + message (invariant 3)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-xmlns-"))
+    bad = tmp / "bad.xml"
+    bad.write_text("<Open><Unclosed></Open>", encoding="utf-8")
+    assert ow._parse_xml(bad, strict=False) is None          # skip, don't abort
+    assert ow._parse_xml(tmp / "does-not-exist.xml", strict=False) is None
+    dashed = tmp / "d.xml"
+    dashed.write_text("<r><!-- a -- b --><k Hash='1' Text='x'/></r>", encoding="utf-8")
+    root = ow._parse_xml(dashed, strict=False)               # --in-comment tolerated even when non-strict
+    assert root is not None and root.tag == "r"
+
+
+# --- stream explorer (live streams + find in a specific stream) --------------------------
+# Synthetic bigs (make_big) stand in for the game's archives; no EA content. The real end-to-end
+# oracle (streams LIVE flips across `mod activate`/`deactivate`) was run against the install; here we
+# reproduce the SAME flip decidably from synthetic .version bytes — LIVE is READ, never assumed.
+
+def _fake_stream_world(root: Path, *, mod_active: bool):
+    """A fake install: a base/patch big (static→_common_2, global→_common_2) + an installed mod big
+    (static→_mod). The master SkuDef includes the mod's add-config only when mod_active. Returns cfg."""
+    gi = root / "install" / "Core" / "1.2"
+    gi.mkdir(parents=True)
+    (gi / "patch2.big").write_bytes(make_big({
+        "data\\static.version": b"_common_2\n",
+        "data\\static_common_2.manifest": b"basemanifest",
+        "data\\global.version": b"_common_2\n",
+        "data\\global_common_2.manifest": b"g",
+        "data\\maps\\official\\m\\map.version": b"_2\n",      # NESTED — must be ignored by the scanner
+    }))
+    mods = root / "mods"
+    mdir = mods / "mymod"
+    mdir.mkdir(parents=True)
+    (mdir / "mymod.big").write_bytes(make_big({
+        "data\\static.version": b"_mod\n",
+        "data\\static_mod.manifest": b"overlaymanifest",
+    }))
+    sku = root / "CNC3EP1_english_1.3.SkuDef"
+    lines = ["set-exe RetailExe\\1.3\\cnc3ep1.dat"]
+    if mod_active:
+        lines.append("add-config C:\\users\\steamuser\\Documents\\"
+                     "Command & Conquer 3 Kane's Wrath\\Mods\\mymod\\mymod.skudef")
+    lines.append("add-config Core\\1.2\\config.txt")
+    sku.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"game_install": str(root / "install"), "mods_dir": str(mods), "install_skudef": str(sku)}
+
+
+def test_scan_big_reads_top_level_versions_and_manifests():
+    """_scan_big reads a big's stream manifests + TOP-LEVEL data\\<family>.version (raw bytes), and ignores
+    nested per-map/UI .version files. One scanner, read straight from the archive (no extract chatter)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-scan-"))
+    big = tmp / "p.big"
+    big.write_bytes(make_big({
+        "data\\static.version": b"_mod\n",
+        "data\\static_mod.manifest": b"M",
+        "data\\maps\\x\\map.version": b"_2\n",
+    }))
+    sc = ow._scan_big(big)
+    assert sc["versions"] == {"static": b"_mod\n"}          # top-level only
+    assert "static_mod" in sc["manifests"] and sc["manifests"]["static_mod"] == 1
+    assert "map" not in sc["versions"]                       # nested .version excluded
+    assert ow._scan_big(tmp / "nonexistent.big") is None
+
+
+def test_version_postfix_and_live_rank():
+    """LIVE postfix is decoded from raw .version bytes; an overlay (_mod) outranks the patch chain, and a
+    higher _common_N outranks a lower one (running patch, invariant 4)."""
+    assert ow._version_postfix(b"_mod\n") == "_mod"
+    assert ow._version_postfix(b"_common_2\r\n") == "_common_2"
+    assert ow._version_postfix(b"") == "" and ow._version_postfix(None) == ""
+    assert ow._live_rank("_mod") > ow._live_rank("_common_2") > ow._live_rank("_common_1") > ow._live_rank("_common")
+
+
+def test_active_mod_dirs_reads_live_skudef():
+    """Active mods come from the live master SkuDef's add-config \\Mods\\<name>\\ lines — present only when
+    activated. This is why the LIVE label flips on activate/deactivate."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-amd-"))
+    cfg_on = _fake_stream_world(tmp / "on", mod_active=True)
+    cfg_off = _fake_stream_world(tmp / "off", mod_active=False)
+    assert [n for n, _ in ow._active_mod_dirs(cfg_on)] == ["mymod"]
+    assert ow._active_mod_dirs(cfg_off) == []
+
+
+def test_live_streams_overlay_wins_and_flips_on_activation():
+    """THE decidable flip (CI-safe mirror of the activate/deactivate oracle): with the mod ACTIVE, the
+    static family LIVE is static_mod attributed to the overlay (finding 0017); with it inactive, LIVE falls
+    back to the base static_common_2 — read from .version bytes, not the _VERSION_POSTFIX constant. A family
+    the mod doesn't touch (global) stays on the base either way."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-live-"))
+    on = ow._live_streams(_fake_stream_world(tmp / "on", mod_active=True))
+    off = ow._live_streams(_fake_stream_world(tmp / "off", mod_active=False))
+    assert on["active_mods"] == ["mymod"]
+    assert on["families"]["static"]["live_stream"] == "static_mod"
+    assert on["families"]["static"]["via"] == "overlay:mymod"
+    assert off["active_mods"] == []
+    assert off["families"]["static"]["live_stream"] == "static_common_2"
+    assert off["families"]["static"]["via"] == "base"
+    # a family the overlay doesn't touch is the base in both states:
+    assert on["families"]["global"]["live_stream"] == "global_common_2"
+    assert off["families"]["global"]["live_stream"] == "global_common_2"
+
+
+def test_locate_stream_big_reaches_base_and_prefers_active_overlay():
+    """find/inspect can target a BASE stream (located in the install), and when a stream is provided by both
+    an active overlay mod and elsewhere, the active overlay (the live one) is chosen."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-loc-"))
+    cfg = _fake_stream_world(tmp, mod_active=True)
+    base_big, label = ow._locate_stream_big(cfg, "static_common_2", None)
+    assert base_big.name == "patch2.big" and label == "install"
+    ovl_big, ovl_label = ow._locate_stream_big(cfg, "static_mod", None)
+    assert ovl_big.name == "mymod.big" and ovl_label == "mod:mymod"
+    try:
+        ow._locate_stream_big(cfg, "no_such_stream", None)
+        assert False, "expected SystemExit for an absent stream"
+    except SystemExit:
+        pass
+
+
+# --- Phase 0: the machine-readable --json seam (the add-on's clean backend) ---------------
+# The Blender asset browser consumes STRUCTURED CLI output, never scraped human text
+# (blender-integration.md §3). These gates fix the JSON schema so the add-on can rely on it,
+# and prove `find --json` returns the SAME asset set as `find` (they share _find_hits — parity
+# by construction, asserted here so a future refactor can't silently diverge them).
+
+class _FakeBig:
+    def __init__(self, name): self.name = name
+
+
+def _mk_idx(stream, big_name, rows):
+    """A minimal load_stream_index-shaped idx from (name, type, inst) rows — enough for _find_hits/
+    _find_hit_json without needing a real V5 manifest (mirrors how _compiler_error is unit-tested
+    with a _FakeProc). The name split matches load_stream_index's own ('Type:Instance')."""
+    entries = []
+    for name, typ, inst in rows:
+        entries.append({"name": name, "type": typ, "inst": inst,
+                        "tid": 0, "iid": 0, "th": 0, "ih": 0, "refs": []})
+    return {"entries": entries, "big": _FakeBig(big_name), "stream": stream, "target": "install"}
+
+
+def test_find_hits_filters_dedupes_and_sorts():
+    """_find_hits: case-insensitive substring on the INSTANCE, optional type restriction, one hit per unique
+    full name, name-sorted. The single source both find paths use (invariant 3)."""
+    idx = _mk_idx("static_common", "s.big", [
+        ("GameObject:NODAvatar", "GameObject", "NODAvatar"),
+        ("W3DContainer:NODAvatar", "W3DContainer", "NODAvatar"),   # same inst, different type -> distinct name
+        ("GameObject:GDIAvatarDummy", "GameObject", "GDIAvatarDummy"),
+        ("GameObject:GDIMARV", "GameObject", "GDIMARV"),
+        ("OnDemandTexture:avatar_body", "OnDemandTexture", "avatar_body"),  # 'avatar' substring, lowercase
+    ])
+    names = [e["name"] for e in ow._find_hits(idx, "avatar", None)]
+    assert names == ["GameObject:GDIAvatarDummy", "GameObject:NODAvatar",
+                     "OnDemandTexture:avatar_body", "W3DContainer:NODAvatar"]   # sorted, all 'avatar' hits
+    typed = [e["name"] for e in ow._find_hits(idx, "avatar", "GameObject")]
+    assert typed == ["GameObject:GDIAvatarDummy", "GameObject:NODAvatar"]       # type restriction honored
+    assert ow._find_hits(idx, "zzz-nomatch", None) == []
+
+
+def test_find_json_schema_is_stable_and_matches_human_set():
+    """find --json emits exactly {name, type, instance, stream, big}, round-trips json.loads, and returns the
+    SAME asset set as the human path (both over _find_hits) — the Phase-0 parity gate."""
+    import json
+    idx = _mk_idx("static_common_2", "patch2.big", [
+        ("GameObject:NODAvatar", "GameObject", "NODAvatar"),
+        ("W3DMesh:NODAvatar_SKN", "W3DMesh", "NODAvatar_SKN"),
+    ])
+    hits = ow._find_hits(idx, "avatar", None)
+    doc = [ow._find_hit_json(idx, e) for e in hits]
+    rt = json.loads(json.dumps(doc))                 # must round-trip as plain JSON
+    assert rt == doc
+    assert all(set(o) == {"name", "type", "instance", "stream", "big"} for o in rt)   # exact key set
+    assert rt[0] == {"name": "GameObject:NODAvatar", "type": "GameObject", "instance": "NODAvatar",
+                     "stream": "static_common_2", "big": "patch2.big"}
+    # parity: the json asset set is the human asset set (both from _find_hits — can't diverge)
+    assert [o["name"] for o in rt] == [e["name"] for e in hits]
+
+
+def test_streams_json_schema_and_overlay_flag_flip():
+    """streams --json: stable {family, live_stream, is_overlay_active, bigs}; is_overlay_active flips with
+    activation — run through the REAL _live_streams on synthetic .version bytes (genuine provenance, the same
+    oracle-mirror as test_live_streams_overlay_wins_and_flips_on_activation)."""
+    import json
+    tmp = Path(tempfile.mkdtemp(prefix="ow-strm-json-"))
+    on = ow._streams_json(ow._live_streams(_fake_stream_world(tmp / "on", mod_active=True)))
+    off = ow._streams_json(ow._live_streams(_fake_stream_world(tmp / "off", mod_active=False)))
+    assert json.loads(json.dumps(on)) == on                        # round-trips as plain JSON
+    assert all(set(o) == {"family", "live_stream", "is_overlay_active", "bigs"} for o in on)
+    byfam_on = {o["family"]: o for o in on}
+    byfam_off = {o["family"]: o for o in off}
+    assert byfam_on["static"]["live_stream"] == "static_mod" and byfam_on["static"]["is_overlay_active"] is True
+    assert byfam_off["static"]["live_stream"] == "static_common_2" and byfam_off["static"]["is_overlay_active"] is False
+    assert byfam_on["static"]["bigs"] == ["mymod.big"]             # the live overlay's big provides it
+    assert byfam_on["global"]["is_overlay_active"] is False        # untouched family stays base in both
+
+
+def _scan_trace_format_mismatches(src_root: Path):
+    """Yield (file, line, max_index, argcount, fmt) for every Tracer/format call in the C# source whose
+    highest `{N}` placeholder index is >= the number of value args — the FormatException-at-runtime class
+    (finding 0032). Only literal-string formats are checked (concatenations/variables are skipped, as their
+    arg count isn't statically known). CI-safe: reads OpenWrath's OWN source, no EA content."""
+    call = re.compile(r'\b(?:_tracer|tracer|Tracer\.\w+)\.'
+                      r'(TraceError|TraceWarning|TraceInfo|TraceNote|TraceData|Message|TraceException)\s*\(')
+
+    def split_args(s):
+        depth = 0; cur = ''; out = []; instr = False; esc = False; q = ''
+        for ch in s:
+            if instr:
+                cur += ch
+                if esc: esc = False
+                elif ch == '\\': esc = True
+                elif ch == q: instr = False
+                continue
+            if ch in '"\'':
+                instr = True; q = ch; cur += ch
+            elif ch in '([{':
+                depth += 1; cur += ch
+            elif ch in ')]}':
+                depth -= 1; cur += ch
+            elif ch == ',' and depth == 0:
+                out.append(cur); cur = ''
+            else:
+                cur += ch
+        if cur.strip():
+            out.append(cur)
+        return out
+
+    for f in sorted(src_root.rglob("*.cs")):
+        txt = f.read_text(encoding="utf-8", errors="replace")
+        for m in call.finditer(txt):
+            i = m.end(); depth = 1; j = i; instr = False; esc = False; q = ''
+            while j < len(txt) and depth > 0:
+                ch = txt[j]
+                if instr:
+                    if esc: esc = False
+                    elif ch == '\\': esc = True
+                    elif ch == q: instr = False
+                else:
+                    if ch in '"\'': instr = True; q = ch
+                    elif ch == '(': depth += 1
+                    elif ch == ')': depth -= 1
+                j += 1
+            args = split_args(txt[i:j - 1])
+            if not args:
+                continue
+            sm = re.match(r'^"((?:[^"\\]|\\.)*)"$', args[0].strip())
+            if not sm:
+                continue
+            fmt = sm.group(1).replace("{{", "").replace("}}", "")
+            idxs = [int(x) for x in re.findall(r'\{(\d+)[,:}]', fmt)]
+            if idxs and max(idxs) >= len(args) - 1:
+                yield (str(f), txt[:m.start()].count("\n") + 1, max(idxs), len(args) - 1, sm.group(1)[:70])
+
+
+def test_no_tracer_format_arg_mismatch_in_source():
+    """Regression for finding 0032 (generalized): NO Tracer format call in the C# source may reference a
+    `{N}` placeholder beyond its argument count — that throws FormatException at runtime and aborts a
+    compile (it was `{3}` with 3 args in GameDataVerifier/Plugin.cs). This guards the whole bug class, not
+    the one instance. Provenance: the .NET String.Format contract (placeholder index must be < arg count)."""
+    src_root = OPENWRATH.parent.parent / "source"
+    if not src_root.is_dir():
+        return  # source tree not present (e.g. packaged modkit only) — nothing to lint
+    bad = list(_scan_trace_format_mismatches(src_root))
+    assert not bad, "format-string arg-count mismatch(es) (FormatException at runtime):\n" + "\n".join(
+        f"  {Path(f).name}:{ln}  max{{{mx}}} but {n} args :: {fmt}" for f, ln, mx, n, fmt in bad)
 
 
 # --- runner (used when pytest is absent) -------------------------------------------------

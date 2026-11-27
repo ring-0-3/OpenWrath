@@ -1,0 +1,35 @@
+Command Line: /SDK/KanesWrathXMLFiles/NOD/Structures/MG_NOD_DisruptionGenerator.xml -dr:/SDK/KanesWrathXMLFiles -data:/SDK/KanesWrathXMLFiles -od:/tmp/OUT -sp:/REPO/schemas/kw/xsd/CnC3Types.xsd -bps:/SDK/Game Files/Manifest/static_common_2.manifest -rm:/SDK/Game Files/Manifest/global_common_2.manifest;/SDK/Game Files/Manifest/static_common_2.manifest -ls:true -cpf:_mod -sc:false -bc:false 
+[00:00:00.0008590] BinaryAssetBuilder started
+[00:00:00.1226437] Cached session data not available.
+[00:00:00.1249510] Error: Could not load XIncludingReader from Mvp.Xml.dll. xi:include is disabled.
+[00:00:00.1262974] Error: Could not load ExpressionEvaluator from BinaryAssetBuilder.ExpressionEval.dll. Expressions are disabled.
+[00:00:00.1328702] Loading 'file:///SDK/KanesWrathXMLFiles/NOD/Structures/MG_NOD_DisruptionGenerator.xml'.
+[00:00:00.5732857] Error: Input file 'art:nbstrong4.w3x' not found (referenced from file:///SDK/KanesWrathXMLFiles/NOD/Structures/MG_NOD_DisruptionGenerator.xml). Treating it as empty.
+[00:00:00.5736092] Loading 'file:///sdk/kaneswrathxmlfiles/.\art/nb/nbstrong4.w3x'.
+[00:00:00.5810431] Error: Input file 'art:nbstrong4_d1.w3x' not found (referenced from file:///SDK/KanesWrathXMLFiles/NOD/Structures/MG_NOD_DisruptionGenerator.xml). Treating it as empty.
+[00:00:00.5812171] Loading 'file:///sdk/kaneswrathxmlfiles/.\art/nb/nbstrong4_d1.w3x'.
+[00:00:00.5821771] Error: Input file 'art:nbstrong4_d2.w3x' not found (referenced from file:///SDK/KanesWrathXMLFiles/NOD/Structures/MG_NOD_DisruptionGenerator.xml). Treating it as empty.
+[00:00:00.5823617] Loading 'file:///sdk/kaneswrathxmlfiles/.\art/nb/nbstrong4_d2.w3x'.
+[00:00:00.5832089] Error: Input file 'art:nbstrong4_d3.w3x' not found (referenced from file:///SDK/KanesWrathXMLFiles/NOD/Structures/MG_NOD_DisruptionGenerator.xml). Treating it as empty.
+[00:00:00.5833748] Loading 'file:///sdk/kaneswrathxmlfiles/.\art/nb/nbstrong4_d3.w3x'.
+[00:00:00.5843056] Loading 'file:///SDK/KanesWrathXMLFiles/BaseObjects/BaseStructure.xml'.
+[00:00:00.5941954] BaseStructure.xml: Compiling GameObject:BaseStructure [942fff2d:4efbce1c]
+[00:00:00.7171294] Reference manifest /SDK/Game Files/Manifest/global_common_2.manifest loaded with warning: Base patch manifest global_common.manifest does not exist.
+[00:00:00.7235354] Loaded 15073 reference assets from /SDK/Game Files/Manifest/global_common_2.manifest
+[00:00:01.0974700] Loaded 21435 reference assets from /SDK/Game Files/Manifest/static_common_2.manifest
+[00:00:01.1176486] MG_NOD_DisruptionGenerator.xml: Compiling GameObject:MG_NOD_DisruptionGenerator [942fff2d:3d1b5a4e]
+[00:00:01.1632195] Error: System.FormatException: Index (zero based) must be greater than or equal to zero and less than the size of the argument list.
+   at System.Text.StringBuilder.AppendFormat(IFormatProvider provider, String format, ReadOnlySpan`1 args)
+   at BinaryAssetBuilder.Core.Diagnostics.Tracer.Output(TraceEventType type, String format, Object[] args) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/Diagnostics/Tracer.cs:line 119
+   at BinaryAssetBuilder.Core.Diagnostics.Tracer.TraceWarning(String format, Object[] args) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/Diagnostics/Tracer.cs:line 183
+   at BinaryAssetBuilder.GameDataVerifier.Plugin.GameObjectVerifier.VerifyDrawModules_DuplicateDefaultStates(XmlNode draw, String gameObjectId) in /REPO/source/BinaryAssetBuilder.GameDataVerifier/BinaryAssetBuilder/GameDataVerifier/Plugin.cs:line 54
+   at BinaryAssetBuilder.GameDataVerifier.Plugin.GameObjectVerifier.VerifyDrawModules(XmlNode node, String gameObjectId) in /REPO/source/BinaryAssetBuilder.GameDataVerifier/BinaryAssetBuilder/GameDataVerifier/Plugin.cs:line 181
+   at BinaryAssetBuilder.GameDataVerifier.Plugin.GameObjectVerifier.Verify(String gameObjectId, String srcFile, XmlNode node) in /REPO/source/BinaryAssetBuilder.GameDataVerifier/BinaryAssetBuilder/GameDataVerifier/Plugin.cs:line 191
+   at BinaryAssetBuilder.GameDataVerifier.Plugin.GameObjectVerifier.Verify(InstanceDeclaration instance) in /REPO/source/BinaryAssetBuilder.GameDataVerifier/BinaryAssetBuilder/GameDataVerifier/Plugin.cs:line 197
+   at BinaryAssetBuilder.GameDataVerifier.Plugin.VerifyInstance(InstanceDeclaration instance) in /REPO/source/BinaryAssetBuilder.GameDataVerifier/BinaryAssetBuilder/GameDataVerifier/Plugin.cs:line 249
+   at BinaryAssetBuilder.Core.SageXml.AssetDeclarationDocument.VerifyInstance(BinaryAsset asset, InstanceDeclaration declaration) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/SageXml/AssetDeclarationDocument.cs:line 823
+   at BinaryAssetBuilder.Core.SageXml.AssetDeclarationDocument.ProcessInstances(OutputManager outputManager, Int32& instancesCompiledCount, Int32& instancesCopiedFromCacheCount) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/SageXml/AssetDeclarationDocument.cs:line 1882
+   at BinaryAssetBuilder.Core.SageXml.DocumentProcessor.ProcessDocumentContents(AssetDeclarationDocument document, OutputManager outputManager, ProcessOptions options, Boolean generateOutput) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/SageXml/DocumentProcessor.cs:line 360
+   at BinaryAssetBuilder.Core.SageXml.DocumentProcessor.ProcessDocumentInternal(String logicalPath, String sourcePath, OutputManager outputManager, ProcessOptions options) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/SageXml/DocumentProcessor.cs:line 581
+   at BinaryAssetBuilder.Core.SageXml.DocumentProcessor.ProcessDocument(String fileName, Boolean generateOutput, Boolean outputStringHashes, Boolean& success) in /REPO/source/BinaryAssetBuilder.Core/BinaryAssetBuilder/Core/SageXml/DocumentProcessor.cs:line 699
+   at BinaryAssetBuilder.BinaryAssetBuilder.DoBuildData() in /REPO/source/BinaryAssetBuilder/BinaryAssetBuilder/BinaryAssetBuilder.cs:line 153

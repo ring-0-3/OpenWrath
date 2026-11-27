@@ -302,6 +302,82 @@ def test_texture_override_argv_is_the_single_cli_invocation():
           "solid mode: --solid + bare --record list (no --image)")
 
 
+def test_send_to_game_mod_name_from_toml():
+    print("[send] _project_mod_name reads [mod] name, else dir basename")
+    import tempfile
+    import openwrath_import as ow
+    d = tempfile.mkdtemp(prefix="ow-sendname-")
+    proj = os.path.join(d, "MyTexProjectDir")
+    os.makedirs(proj)
+    check(ow._project_mod_name(proj) == "MyTexProjectDir", "no toml -> dir basename")
+    with open(os.path.join(proj, "mod.toml"), "w", encoding="utf-8") as fh:
+        fh.write('[mod]\nname = "RedeemerSkin"\ntarget = "x"\nstream = "static_mod"\n')
+    check(ow._project_mod_name(proj) == "RedeemerSkin", "[mod] name wins over dir basename")
+
+
+def test_send_to_game_runs_build_then_activate_in_order():
+    print("[send] send_texture_to_game = build-local --install THEN activate <name> (0031 chain)")
+    import tempfile
+    import openwrath_import as ow
+    from openwrath_import import cli
+
+    d = tempfile.mkdtemp(prefix="ow-sendchain-")
+    proj = os.path.join(d, "proj")
+    os.makedirs(proj)
+    with open(os.path.join(proj, "mod.toml"), "w", encoding="utf-8") as fh:
+        fh.write('[mod]\nname = "SkinMod"\ntarget = "x"\nstream = "static_mod"\n')
+
+    calls = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "  ✓ ok\n"
+        stderr = ""
+
+    orig = cli.run_openwrath
+    cli.run_openwrath = lambda ow_cmd, args, **kw: (calls.append(list(args)) or _FakeProc())
+    try:
+        ow.send_texture_to_game(proj, ow_cmd=["openwrath"], report=lambda m: None)
+        check(calls == [["mod", "build-local", proj, "--install"], ["mod", "activate", "SkinMod"]],
+              "plain chain: build-local --install, then activate SkinMod (toml name), in order")
+        calls.clear()
+        ow.send_texture_to_game(proj, ow_cmd=["openwrath"], force=True, report=lambda m: None)
+        check(calls == [["mod", "build-local", proj, "--install", "--force"],
+                        ["mod", "activate", "SkinMod", "--force"]],
+              "force appends --force to both steps")
+    finally:
+        cli.run_openwrath = orig
+
+
+def test_send_to_game_aborts_on_failed_step():
+    print("[send] a failed step raises and does NOT run the next (no half-activate)")
+    import tempfile
+    import openwrath_import as ow
+    from openwrath_import import cli
+
+    proj = tempfile.mkdtemp(prefix="ow-sendfail-")
+    calls = []
+
+    class _FailProc:
+        returncode = 1
+        stdout = "error: Kane's Wrath appears to be RUNNING\n"
+        stderr = ""
+
+    orig = cli.run_openwrath
+    cli.run_openwrath = lambda ow_cmd, args, **kw: (calls.append(list(args)) or _FailProc())
+    try:
+        raised = False
+        try:
+            ow.send_texture_to_game(proj, ow_cmd=["openwrath"], report=lambda m: None)
+        except cli.DecompileError:
+            raised = True
+        check(raised, "build-local failure raises DecompileError")
+        check(len(calls) == 1 and calls[0][1] == "build-local",
+              "stops after the failed first step — activate is never attempted")
+    finally:
+        cli.run_openwrath = orig
+
+
 def test_resolve_openwrath_cmd_finds_repo_cli():
     print("[export] resolve_openwrath_cmd locates <repo>/modkit/openwrath")
     from openwrath_import import cli
@@ -313,6 +389,9 @@ def test_resolve_openwrath_cmd_finds_repo_cli():
 def main():
     test_texture_edit_targets_maps_label_to_image()
     test_texture_override_argv_is_the_single_cli_invocation()
+    test_send_to_game_mod_name_from_toml()
+    test_send_to_game_runs_build_then_activate_in_order()
+    test_send_to_game_aborts_on_failed_step()
     test_resolve_openwrath_cmd_finds_repo_cli()
     test_shader_names_synthetic()
     test_base_color_slot_precedence()

@@ -75,6 +75,25 @@ strength: finish what's decidable, then validate the keystone, then the frontier
    custom skin (a Hatsune Miku repaint across `NURedeemer`/`NURedeemer2`/`NURedeemer3`, `nvcompress`-encoded) rendered
    on the Nod Redeemer, team-colour intact, no crash — and a tutorial (`docs/tutorials/edit-a-unit-texture-in-blender.md`)
    captures the workflow. **Remaining:** the shareable **zero-EA diff** form; `OnDemandTexture`/file-backed routes.
+7.5. ✅ **Seamless in-Blender loop — search → import → (texture) send-to-game (DONE, 2026-11-27).** Closes the gap
+   where by-name discovery lived only on the CLI. (a) A **machine-readable `--json` seam** on `openwrath find`,
+   `streams`, and `blender model` (stable schemas, human output unchanged; parity-gated). (b) An **in-Blender asset
+   browser** (`blender/openwrath_import/browser.py`, VIEW3D ▸ *OpenWrath* panel): search assets by name in a chosen
+   live stream, one-click decode-with-textures + import — a **thin front-end**, every list/decode shells out to the
+   `--json` seam (grep-clean of big/manifest/.version/RefPack parsing; `test_browser.py`). The import runs the
+   **existing** `import_file`; a **background modal** operator keeps Blender responsive during the per-asset dotnet
+   decode. **Decidable gate:** `test_browser_selfconsistency.py` proves the browser's import yields the *same scene*
+   as the plain CLI import (it routes through the one `import_decoded` → `import_file`). (c) A **"Send to game"** toggle
+   on the texture-edit operator chains the proven [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md)
+   commands (`mod build-local --install` → `mod activate`) in one click — stated-tier, reuses the existing CLI, no new
+   in-game claim (`test_textures.py` covers name-resolution/order/force/abort).
+   - ⛔ **Mesh "send to game" is deliberately NOT shipped — GATED.** A mesh *edit's* write-path is verified (0025
+     packer + 0028 round-trip gate), but **in-game acceptance of an edited/new mesh has never been proven** — there is
+     no mesh analogue of finding 0031. A one-click "send model to game" would ship an **unverified** capability and
+     imply parity with the texture loop. **Gate:** first prove the mesh-edit→in-game loop decidably (edit a shipped
+     mesh → package via the record/overlay route → load in KW → renders, no crash) and write it up as a finding; only
+     then wire the button (EXPERIMENTAL-labelled until that finding exists). The model exporter remains Export ▸
+     *OpenWrath Asset (.xml)* (round-trip tier), with no in-game chain behind it.
 8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)
@@ -240,62 +259,60 @@ never report a stated tier as byte-exact ([verification-blind-spots](docs/design
     `openwrath mod merge <modA> <modB> … → one overlay`, with per-asset clash detection.
   - ✅ `mod check` — pre-flight validation: dangling references + unknown fields / schema errors with `file:line`,
     plus per-type schema drift vs the target. Runs **automatically before a bake** (`--no-check` to skip).
-  - 📋 **stream explorer — list available streams, show which are LIVE, and search within one.** Today `find` searches
-    one (default) installed stream by name and there is no way to see what streams exist or which the engine actually
-    loads. Add: **(a) `openwrath streams`** — enumerate the stream families present across the game's `.big` archives
-    (`static_common` / `global_common` / `global_english` / … ) and mark **which are live** via the `.version` redirect
-    (`data\<family>.version` → base vs the `_mod` overlay — the live-stream mechanism from findings
-    [0016](docs/findings/0016-static-mod-stream-is-complete-replacement-not-overlay.md)/[0017](docs/findings/0017-overlay-mod-overrides-base-gameplay-the-complete-recipe.md),
-    so a user sees at a glance whether an overlay is active and which stream wins); **(b) `find --stream <name>`**
-    (and `inspect --stream`, already flagged in the diagnosability papercut below) — target a specific stream so you
-    can search within it rather than the default. **Reuse, don't re-derive:** `lib/bigextract.entries` (big contents),
-    the existing `.version` resolver (`_VERSION_POSTFIX` / the `<family>.version` reader in the build path), the
-    stream-name discovery already in `verify`, `lib/biglist.py`, and the `find` matcher — this is expose-and-wire, not
-    new format work.
+  - ✅ **stream explorer — DONE (2026-11-27).** **(a) `openwrath streams`** enumerates the stream families across the
+    game's `.big` archives and marks **which stream each one LIVE-loads** — read from the actual
+    `data\<family>.version` bytes in the bigs the ACTIVE master SkuDef loads (never the write-time
+    `_VERSION_POSTFIX` constant). An ACTIVE overlay mod that ships `<family>.version` wins its family (finding 0017);
+    otherwise the highest-ranked base/patch postfix by a grounded order (`_live_rank`): the patch `_mod` overlay over
+    the chain (0016/0017), then higher `_common_N` (invariant 4), then bare base — and genuine rank ties (e.g.
+    `_common_2` + `_english_2`, language / load-order) are shown as **multiple** live candidates, not one asserted
+    winner. The LIVE label **flips correctly across
+    `mod activate`/`deactivate`** (verified end-to-end + a CI-safe synthetic mirror,
+    `test_live_streams_overlay_wins_and_flips_on_activation`). Two active overlays on one family → reported as a
+    CONFLICT (0017 mutual exclusivity), not a silently-asserted winner. **(b) `find`/`inspect`/`uses`/`trace`
+    `--stream <name>`** now reach ANY stream — a base stream (`static_common_2`, `global_common_2`) or a live overlay —
+    via `_locate_stream_big` (prefers the active overlay on ties), with RefPack-decompression of compressed base
+    stream files so inspect decodes them (e.g. `inspect GDIMammoth --stream static_common_2` shows the stock values;
+    the default live `static_mod` shows a mod's edits). **§3 reuse:** one `_scan_big` is the single big scanner + the
+    only `.version` reader (the duplicated read in `_install_overlay_stream` was folded into it), reusing
+    `lib/bigextract.entries` + the shared `refpack` codec.
   - 📋 base-game-target guard — default to mod targets; require an explicit flag + warning to splice base-game
     streams (avoids C&C:Online / replay desync).
   - 📋 installable command — a `pipx`-installable `openwrath` that locates or fetches the compiler binary, so
     setup is "install + init" rather than "clone + build".
-  - 📋 **GameObject-override robustness — three real bugs hit modding the GDI construction yard (2026-11-25).**
-    (a) **Unnamed stock modules — `mod check` FALSE-fails an override that actually compiles and runs.** When a
-    stock GameObject carries a module with no `id` (every unfolding structure's `StructureUnpackUpdate` — all GDI +
-    Nod base buildings), `mod check` reports `has an unnamed module …` as a **fatal error**. But this is
-    check over-strictness, **not** a real block: the override compiles (the asset is emitted) and **runs in-game** —
-    the `hitscan-and-money` mod's GDI `fastbuild.xml` (9 such structures) is proven working, and the Nod equivalent
-    (21 structures, finding [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md) fast-test overlay)
-    built + ran the same way. The base ships these exact unnamed modules and the game runs them, so the override
-    (base + a BuildTime/BuildCost change) is fine. **Impact:** it forces `--no-check`, which throws out ALL
-    pre-flight validation. **Fix (check-side):** downgrade the `unnamed module` compiler diagnostic to a warning for
-    a REPLACE/`inheritFrom` override whose base is unmodified in that respect (don't fail the whole build); separately,
-    optionally auto-name unnamed base modules so authors *can* target them.
-    (b) **The `mod package` block-extractor (`_find_toplevel_block`) is indent-sensitive.** A full/decompiled
-    override whose indentation isn't uniform gets its element body truncated in the assembled `static.xml`
-    (`GameObject start tag … does not match end tag of AssetDeclaration`). Make block extraction tag-depth-based,
-    not indent-based — so a decompiled asset is directly usable as an override source.
-    (c) **`inheritFrom` overrides pull unexpanded base `#define` macros.** The sliced base can contain macro
+  - **GameObject-override robustness — three real bugs hit modding the GDI construction yard (2026-11-25).**
+    (a) ✅ **Unnamed stock modules — `mod check` FALSE-failed an override that compiles and runs — FIXED (batch-1 D3b,
+    2026-11-27).** When a stock GameObject carries a module with no `id` (every unfolding structure's
+    `StructureUnpackUpdate` — all GDI + Nod base buildings), `mod check` reported `has an unnamed module …` as a
+    **fatal error**, forcing `--no-check` (which throws out ALL pre-flight validation). The override compiles and
+    **runs in-game** (`hitscan-and-money` GDI `fastbuild.xml`; the Nod fast-test overlay, finding
+    [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md)). **Fix:** `_check_sources` now
+    **attributes the fault** — an `unnamed module`/dangling diagnostic inherited verbatim from the unmodified base of
+    an `inheritFrom` override is a **warning** (`_is_base_inherited`), while one the user's OWN source introduces
+    still **errors** (negative control). Not a blanket suppression (invariant 2). The hitscan overlay now checks
+    **0 errors, 58 warnings** — no `--no-check`.
+    (b) ✅ **The `mod package` block-extractor (`_find_toplevel_block`) — ALREADY FIXED.** Block extraction detects
+    indent per-file and bounds inline-closed siblings; covered by `test_toplevel_block_tab_and_space_indent` +
+    `test_toplevel_block_inline_closed_siblings`. (Earlier framing as an open indent-sensitivity bug was stale.)
+    (c) 📋 **`inheritFrom` overrides pull unexpanded base `#define` macros.** The sliced base can contain macro
     values (`CampnessValue="CAMPNESS_CONYARD"`) that fail the package compile (ExpressionEvaluator is off in that
     path); the define-slicer (finding [0015]) doesn't always harvest them. Harvest/expand the base's defines.
     *Workaround used:* a self-contained **decompiled** full override (clean values, no base include) — works once
     its indentation is uniform (bug b).
-  - 📋 **Diagnosability / signposting papercuts — three hit during the 0011 commando re-investigation (2026-11-25).**
-    Each cost real time because the tool failed *opaquely* rather than pointing at the fix.
-    (a) **`inspect` desyncs on the installed stream with no fallback or hint.** `openwrath inspect GU_CMMNDO_SKL`
-    returned `<RawAsset … reason="desync: struct W3DHierarchy@0 len 12 past instance end (0)">` — looks like a
-    decompiler bug — yet the *same* asset decompiles byte-exact via `bab-decompile.dll decompile-stream` against the
-    clean `ea-roundtrip/eastream/static_common.manifest` + the right `--rm`/`--schema`. `inspect` should (i) print
-    *which* stream it read, (ii) on desync, suggest (or auto-fall-back to) the clean roundtrip stream, and (iii)
-    accept a `--stream`/`--rm` override so `inspect` can reach the base asset without hand-running the raw tool.
-    (b) **`mod bake` / `build-local` swallow the compiler's real error message.** A failed override compile printed
-    only `error: compile produced no stream for GDICommando.xml:` followed by a stack trace whose first line was
-    truncated mid-path (`aryAssetBuilder/Core/SageXml/DocumentProcessor.cs:line 360`) — the exception *Message* (the
-    actual cause) was cut off, and `-v` didn't surface it. Surface the compiler's exception Message + the offending
-    XML `file:line`, not a truncated stack tail.
-    (c) **No signpost that replacing an inherited module needs `xai:joinAction="Replace"`.** `mod add` scaffolds an
-    `inheritFrom` override commented "change an attribute or add a child element here", but adding a module whose
-    `id` already exists on the base (e.g. a `<ScriptedModelDraw id="ModuleTag_Draw">` to re-point a `WeaponLaunchBone`)
-    fails with the opaque error in (b). The join-action idiom (`="Replace"` to swap a module, `="Remove"` to drop
-    one) is undocumented in the scaffold. Mention it in the `mod add` comment and/or detect duplicate-module-id at
-    compile and suggest it. *Workaround used:* add `xai:joinAction="Replace"` to the overriding module — compiles clean.
+  - **Diagnosability / signposting papercuts — three hit during the 0011 commando re-investigation (2026-11-25).**
+    (a) ✅ **`inspect` desync signposting — FIXED (batch-1 D4a).** `inspect` now prints *which* stream + big it read
+    (to stderr, so stdout XML stays pipeable), and on a `<RawAsset … desync>` prints a hint that it is usually the
+    installed overlay (not a decompiler bug) and to try `--stream static_common` / `--no-cache`. The `--stream`
+    override already existed.
+    (b) ✅ **`mod bake` / `build-local` swallowed the compiler's real error — FIXED (batch-1 D1).** All compile/decode
+    failure sites now route through ONE shared extractor (`_compiler_error`) that leads with the first non-benign
+    Error/Critical/Exception across **both** streams + the asset in flight (Type:Instance + file), falling back to a
+    bounded tail only when nothing structured matched — never a truncated mid-path stack tail.
+    (c) ✅ **`xai:joinAction="Replace"` signpost — DONE (batch-1 D4b + follow-up).** The `mod add` scaffold comment
+    documents `joinAction="Replace"` (swap an inherited module) / `="Remove"` (drop one), and `mod check` now appends
+    the same hint to a genuine same-name module collision (`_actionable_hint`, keyed on the verifier's "has 2 modules
+    with the same name" message). Note a plain duplicate-*id* module usually **merges** by id rather than erroring
+    (finding 0001), so the detector fires only on a real un-mergeable collision — where `joinAction` is the fix.
   - ✅ **Projectile-launch SOLVED + forward-reference tooling (finding
     [0011](docs/findings/0011-hitscan-units-do-not-detonate-launched-projectiles.md), 2026-11-26).** A hitscan unit
     *can* launch a projectile — the gate was **stream load-ORDER**, not "engine coupling": a `ProjectileNugget` binds
@@ -332,39 +349,32 @@ never report a stated tier as byte-exact ([verification-blind-spots](docs/design
   See **[modkit/README.md](modkit/README.md)**. This is the start of the "reliability as a platform" phase:
   make the verified toolchain usable, not just correct.
 - 🔧 **Modkit DX / linux-port gaps** (hit while building a record-overlay texture + instant-build test, 2026-11-26):
-  - 📋 **Opaque `FormatException` compiling some expression-macro assets** (diagnose; the evaluator is NOT disabled).
-    Certain SDK assets fail to compile with a bare `System.FormatException: Index (zero based) must be … less than the
-    size of the argument list` — no file/line/asset named. Observed on the modular epic Nod structures
-    `MG_NOD_DisruptionGenerator` / `MG_NOD_TemplePrime` / `MG_NOD_TiberiumForge` (the Warmech Facility and
-    `NODMetaUnit`/Redeemer compile fine). **⚠ Do not misread this as "the evaluator is disabled" (present-but-unfed
-    trap, findings [0008](docs/findings/0008-xinclude-xpointer-not-honored.md)/[0015](docs/findings/0015-standalone-overlay-override-needs-sliced-inheritfrom-base.md)
-    + blind-spots §"present-but-unfed"):** the native `ExpressionEvaluator` **is present and wired**
-    (`ExpressionEvaluatorWrapper` returns `new ExpressionEvaluator(document)`; `$(NAME)`/`=$DEFINE*2+5` substitution),
-    and XInclude is handled by the custom `ResolveXIncludes` — the startup "Expressions/xi:include are disabled"
-    messages (Mvp.Xml fails to load) are **benign**, not the cause. So the real question is **what input these specific
-    assets feed the present evaluator** that trips a `String.Format` arg-count mismatch (a sliced/missing `#define`, a
-    macro form the port mishandles) — a diagnosis task, NOT "port/enable the evaluator". Impact: those assets can't be
-    modded on Linux today. Fix: find the failing macro/define for the named assets (and whether it's the 0015
-    sliced-`#define` class), **and** catch the `FormatException` to emit a per-asset `file:line` + the offending
-    expression instead of a bare stack trace.
-  - 📋 **`compile_source` error reporting hides the real exception.** On a compile failure it does
-    `sys.exit(f"…:\n{r.stdout[-800:]}")` — a blind tail of stdout only, which captured the stack-trace *tail* (even
-    mangling `BinaryAssetBuilder`→`aryAssetBuilder` at the wrap) but **not** the exception message, and **nothing from
-    stderr**. The actual cause was only visible by re-running `Debug/BinaryAssetBuilder.dll` by hand. Fix: surface the
-    first `Error:`/`Exception` line from stdout+stderr, not a fixed-size tail.
-  - 📋 **`mod check` FALSE dangling-ref errors — reference scope is too narrow.** The check loads only
-    `global_common_2` + `static_common_2`, so a base asset that lives in `static_common` (or `_1`) reads as a FATAL
-    dangling ref even though it resolves in the complete assembled stream (hit on `NODRefinery` →
-    `AttributeModifier_DoesContainTiberium` and `NODTiberiumLiquidationFacility` → `OCL_NODVeinDetonationTrigger`;
-    GDI `fastbuild.xml` hits the identical `GDIRefinery` case). Combined with (a) above, this is why the proven
-    instant-build overlays can only build with `--no-check`. **Fix:** load the full static chain
-    (`static_common` + `_1` + `_2`) into the check's reference scope, matching what `build-local` assembles against,
-    so an in-base ref isn't reported as dangling. (Pairs with the scope-driven severity rule of finding 0015.)
-  - 📋 **Opaque XML-parse error when a source has `--` in a comment.** `declared_overrides` / `_check_sources` parse
-    sources with stdlib `ElementTree`, which (per the XML spec) rejects `--` inside a comment — but the compiler
-    tolerates it, so a source that compiles fine aborts the modkit with a bare `ParseError: not well-formed … line N,
-    col C` and **no filename**. Hit authoring a fast-build file whose comment mentioned the `no-check` flag with a
-    double dash. **Fix:** catch the `ParseError`, name the offending file + line, and hint at `--`-in-comment.
+  - ✅ **`FormatException` on `MG_NOD_DisruptionGenerator` / `MG_NOD_TemplePrime` / `MG_NOD_TiberiumForge` — DIAGNOSED
+    (batch-1 D2, finding [0032](docs/findings/0032-formatexception-is-a-verifier-diagnostic-format-string-bug.md)).**
+    **Stale framing corrected:** this is **not** an expression-macro failure and **not** the 0015 sliced-`#define`
+    class — both hypotheses were refuted by reproducing it. The real cause is a **verifier diagnostic format-string
+    bug**: `GameDataVerifier/Plugin.cs:54` `TraceWarning("… {0} … {1} … {3}", go, count, name)` references `{3}` with
+    only 3 args → `FormatException`, latent until a GameObject trips the "duplicate default animation states" warning.
+    **FIXED** (`{3}`→`{2}`, rebuilt): all three assets now compile and the verifier *prints* the warning. A source-wide
+    scan found it was the only such typo; that scan is a standing regression (`test_no_tracer_format_arg_mismatch_in_source`).
+    Modkit also **surfaces** any such crash legibly (asset + file, via the shared extractor below).
+  - ✅ **Compiler-error reporting hid the real exception — FIXED (batch-1 D1).** All ≥7 `stdout[-N:]`/`stderr[-M:]`
+    tail-slice sites (`compile_source`, `inspect`, `verify`, the decode paths, DDS encode) + `_check_sources` now
+    route through ONE shared `_compiler_error`/`_error_lines` extractor: the first non-benign Error/Critical/Exception
+    across **both** streams, with the asset in flight, benign startup notices filtered, bounded-tail fallback only when
+    nothing structured matched. Gated by a committed real-failure fixture.
+  - ✅ **`mod check` FALSE dangling-ref errors — FIXED (batch-1 D3a), by a DIFFERENT mechanism than planned.**
+    **Stale framing corrected:** the "load the full static chain into the reference scope" remedy was tried and
+    **empirically does not resolve these refs** — `AttributeModifier_DoesContainTiberium` is referenced but defined
+    *nowhere* (not even in the SDK), and `OCL_NODVeinDetonationTrigger` is defined in an SDK source but absent from
+    every shipped static manifest (base source-drift); adding `static_common`/`_1` to `-rm` resolves 0 of them. The
+    real fix is **fault attribution** (shared with D3b): a dangling ref inherited from the unmodified base of an
+    `inheritFrom` override is a **warning**, one the user's own source introduces still **errors**. The scope-driven
+    severity of finding 0015 is kept intact beneath it.
+  - ✅ **Opaque XML-parse error on `--` in a comment — FIXED (batch-1 D3c).** `declared_overrides` now parses via a
+    shared tolerant `_parse_xml` that, matching the compiler's tolerance, strips comments and retries on a
+    `--`-in-comment `ParseError`; a genuinely malformed source still fails but with a named `file:line:col` + hint,
+    never a bare stack.
   - ✅ **One-command mod activate/deactivate (finding [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md)).**
     `openwrath mod activate <name>` / `deactivate [<name> | --all]` back up the pristine master SkuDef
     (`.openwrath-orig`), add/remove exactly the mod's `add-config` line, warn on static-overlay mutual exclusivity

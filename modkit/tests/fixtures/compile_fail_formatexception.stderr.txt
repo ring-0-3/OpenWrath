@@ -1,0 +1,2 @@
+[linux-port] skipping plugin 'BinaryAssetBuilder.AudioCompiler.Plugin, BinaryAssetBuilder.AudioCompiler': The type initializer for 'Native.Audio' threw an exception.
+[linux-port] skipping plugin re-init 'BinaryAssetBuilder.AudioCompiler.Plugin, BinaryAssetBuilder.AudioCompiler': The type initializer for 'Native.Audio' threw an exception.

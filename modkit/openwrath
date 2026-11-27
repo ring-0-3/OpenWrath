@@ -23,8 +23,9 @@ Subcommands:
   mod package   build a self-contained, shareable mod (own big + SkuDef) for Mods/ — ships zero EA content
   mod check     pre-flight validation (dangling refs / unknown fields / schema drift) with file:line
   mod revert    restore a target mod's big from the last openwrath backup
-  inspect <a>   decompile + print ONE asset from the installed stream (what the game actually loads)
-  find <text>   list installed assets whose name contains <text> (optionally --type)
+  streams       list stream families + mark which stream each engine LIVE-loads (base vs _mod overlay)
+  inspect <a>   decompile + print ONE asset from a stream (--stream any base/overlay; default: what's live)
+  find <text>   list assets whose name contains <text> in a stream (--stream any base/overlay; --type)
   uses <a>      list assets that REFERENCE <a> (reverse refs — spot shared templates before editing)
   trace <a>     print <a>'s outgoing reference tree (unit -> weapons -> projectiles -> fx -> ...)
 """
@@ -329,10 +330,47 @@ def parse_manifest(path: str) -> list[dict]:
     return out
 
 
+def _parse_xml(path, *, tolerant_comments: bool = True, strict: bool = True):
+    """Parse an XML file to its root element, with ONE legible failure mode (single source of truth for
+    'this source won't parse', invariant 3). stdlib ElementTree rejects a `--` inside an XML `<!-- comment -->`
+    (XML spec) — but BAB's own parser tolerates it, so a source that compiles fine would otherwise abort the
+    modkit with a bare `ParseError: not well-formed … line N, col C` and no filename. So on a parse error we
+    first retry with comments stripped (matching the compiler's tolerance). If it STILL won't parse (or can't
+    be read): `strict` (the default) raises a SystemExit naming the file + line/col + the `--`-in-comment hint;
+    `strict=False` returns None instead (for callers that legitimately skip an optional/unreadable file)."""
+    import xml.etree.ElementTree as ET
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        if strict:
+            sys.exit(f"error: cannot read XML {path}: {e}")
+        vlog(f"  skip unreadable XML {Path(path).name}: {e}")
+        return None
+    try:
+        return ET.fromstring(text)
+    except ET.ParseError as e:
+        if tolerant_comments:
+            stripped = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+            if stripped != text:
+                try:
+                    root = ET.fromstring(stripped)
+                    vlog(f"  tolerated non-fatal XML in {Path(path).name} by ignoring comments "
+                         f"(a '--' inside an <!-- comment --> — the compiler accepts it): {e}")
+                    return root
+                except ET.ParseError:
+                    pass
+        line, col = getattr(e, "position", (0, 0))
+        if not strict:
+            vlog(f"  skip unparseable XML {Path(path).name}: {e}")
+            return None
+        sys.exit(f"error: {path}:{line}:{col}: XML will not parse: {e}\n"
+                 "  hint: a '--' (double-dash) inside an XML <!-- comment --> is rejected here though the "
+                 "compiler tolerates it — remove or single-space the double-dash.")
+
+
 def declared_overrides(source_xml: Path) -> list[str]:
     """Instance ids the mod itself declares as top-level overrides (not inside <Includes>)."""
-    import xml.etree.ElementTree as ET
-    root = ET.parse(source_xml).getroot()
+    root = _parse_xml(source_xml)
     skip = {"Tags", "Includes"}
     ids = []
     for child in root:
@@ -378,6 +416,95 @@ def _dotnet_env() -> dict:
 def _run(cmd: list[str], **kw):
     import subprocess
     return subprocess.run(cmd, env=_dotnet_env(), **kw)
+
+
+# --- ONE legible compiler/subprocess-error extractor (single source of truth, invariant 3) --------
+# Every "a subprocess failed — show the user why" site routes through _compiler_error() instead of its
+# own stdout/stderr byte-tail. A fixed tail drops stderr, can slice a word in half, and buries the real
+# cause under benign startup chatter; this leads with the first NON-BENIGN Error/Critical/Exception line
+# found across BOTH streams, annotated with the asset/position it names, and only falls back to a bounded
+# raw tail when nothing structured matched (so output is never hidden, but the cause comes first).
+# _BENIGN_DIAG is the shared benign-notice filter: Mvp.Xml / ExpressionEvaluator unavailable on Linux
+# (red herrings, findings 0008/0015), the native AudioCompiler plugin skip, the cache-miss note, the
+# "Base patch manifest … does not exist" reference-load warning, and art inputs "Treating it as empty".
+_BENIGN_DIAG = ("XIncludingReader", "ExpressionEvaluator", "AudioCompiler", "linux-port",
+                "Base patch manifest", "Cached session data", "Treating it as empty")
+
+_TS_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\.\d+\]\s*")
+
+
+def _strip_ts(line: str) -> str:
+    """Drop BAB's `[HH:MM:SS.fffffff] ` log-timestamp prefix (if present) and trailing space."""
+    return _TS_RE.sub("", line).rstrip()
+
+
+def _error_lines(text: str) -> list[str]:
+    """The real compiler-error messages in `text` — THE authority for 'which lines count as a failure'.
+    A line qualifies iff (timestamp stripped) it is a `Critical:`/`Error:` diagnostic OR a bare
+    `*Exception:` / `Unhandled exception` line, AND carries no benign-notice token (`_BENIGN_DIAG`).
+    Benign-only output → []. Reused by _compiler_error (reporting) and _check_sources (per-issue
+    enumeration) so the two never drift. Note dangling refs are emitted by the compiler as *Warning:*
+    lines (TraceWarning, AssetDeclarationDocument), so they are intentionally NOT captured here —
+    _check_sources classifies those separately with scope-driven severity (finding 0015)."""
+    out: list[str] = []
+    for raw in text.splitlines():
+        line = _strip_ts(raw)
+        m = re.match(r"(?:Critical|Error): (.+)", line)
+        if m:
+            msg = m.group(1).strip()
+        elif re.match(r"(?:Unhandled [Ee]xception|[A-Za-z_][\w.]*Exception):", line):
+            msg = line
+        else:
+            continue
+        if any(b in msg for b in _BENIGN_DIAG):
+            continue
+        out.append(msg)
+    return out
+
+
+def _error_context(text: str, cause: str) -> str:
+    """Best-effort 'where did it fail' suffix for `cause`: the asset in flight when it blew up (BAB logs
+    `<file>.xml: Compiling <Type>:<Instance>` immediately before), plus a `line N`/`col C` position if the
+    cause names one. '' when nothing locatable. General (no instance hardcoded) — reads only the log."""
+    ctx = ""
+    last = None
+    for raw in text.splitlines():
+        line = _strip_ts(raw)
+        cm = re.search(r"(?:(\S+\.xml): )?Compiling (\w+:[\w.]+)", line)
+        if cm:
+            last = (cm.group(1), cm.group(2))
+        if cause and cause in line:
+            break
+    if last:
+        ctx = f" [while compiling {last[1]}" + (f" in {last[0]}]" if last[0] else "]")
+    pm = re.search(r"line (\d+)(?:,? col(?:umn)? (\d+))?", cause)
+    if pm:
+        ctx += f" (line {pm.group(1)}" + (f", col {pm.group(2)}" if pm.group(2) else "") + ")"
+    return ctx
+
+
+def _compiler_error(r, *, tail: int = 1200) -> str:
+    """One legible message for a failed subprocess `r` (a completed result with `.stdout`/`.stderr`,
+    either possibly None). Leads with the first real non-benign error found across BOTH streams, annotated
+    with the asset/position it names; lists up to a few further distinct errors; falls back to a bounded
+    raw tail of both streams (never empty) when nothing structured matched. A raw framework exception
+    (`System.…Exception`) is flagged as an internal compiler/verifier fault so a bare stack is never all
+    the user sees."""
+    out = r.stdout or ""
+    err = r.stderr or ""
+    both = out + ("\n" + err if err else "")
+    reals: list[str] = []
+    for msg in _error_lines(both):
+        if msg not in reals:
+            reals.append(msg)
+    if reals:
+        head = reals[0] + _error_context(both, reals[0])
+        if re.match(r"(?:System\.)?[A-Za-z_][\w.]*Exception:", reals[0]) and "Compiling" in both:
+            head += "\n  (internal compiler/verifier error — re-run with -v for the full stack)"
+        extra = [e for e in reals[1:4]]
+        return head + "".join("\n  also: " + e for e in extra)
+    tailtext = (out[-tail:] + err[-tail:]).strip()
+    return tailtext or "(subprocess produced no output)"
 
 
 # --- session cache for extracted streams -------------------------------------------------
@@ -457,7 +584,7 @@ def compile_source(cfg: dict, source: Path, outdir: Path) -> tuple[Path, Path]:
     r = _run(_compile_cmd(cfg, source, outdir), capture_output=True, text=True)
     manifests = glob.glob(str(outdir / "*_mod.manifest"))
     if not manifests:
-        sys.exit(f"error: compile produced no stream for {source.name}:\n{r.stdout[-800:]}")
+        sys.exit(f"error: compile produced no stream for {source.name}:\n{_compiler_error(r)}")
     mf = Path(manifests[0])
     return mf, mf.with_suffix("") / "assets"
 
@@ -668,7 +795,11 @@ def cmd_mod_add(args) -> int:
         '\t     so you only list what you change below. (The current definition was printed when',
         f'\t     this file was created; re-print it any time with `openwrath inspect {inst}`.) -->',
         f'\t<{tag} id="{inst}" inheritFrom="{inst}">',
-        '\t\t<!-- e.g. change an attribute or add a child element here -->',
+        '\t\t<!-- e.g. change an attribute or add a child element here.',
+        '\t     To REPLACE a module the base already defines with the same id (instead of adding a second',
+        '\t     one, which fails with "Duplicate ... id"/module-merge errors), mark it:',
+        '\t         <SomeModule id="ModuleTag_Thing" xai:joinAction="Replace"> … </SomeModule>',
+        '\t     (xai:joinAction="Remove" deletes an inherited module.) -->',
         f'\t</{tag}>',
         '',
         '</AssetDeclaration>',
@@ -1284,6 +1415,64 @@ _VERSION_POSTFIX = "_mod"   # the active static overlay postfix (data\<family>.v
 _STATIC_CHAIN = ("static_common_2", "static_common_1", "static_common")
 
 
+def _iter_bigs(*roots):
+    """Yield every `.big` under the given roots, read-only. The ONE big-discovery walk (invariant 3),
+    reused by the overlay installer, the stream explorer, and the stream locator."""
+    for root in roots:
+        if root and Path(root).is_dir():
+            yield from sorted(Path(root).rglob("*.big"))
+
+
+def _scan_big(big):
+    """Read a `.big`'s table ONCE and return what matters for stream discovery, or None if unreadable:
+      {'archived':  {basename_lower: exact-archived-name},   # for repacking (keeps the big's casing)
+       'manifests': {stream_name: manifest_size},            # every data\\<stream>.manifest
+       'versions':  {family: raw_version_bytes}}             # top-level data\\<family>.version, RAW bytes
+
+    THE single big scanner (invariant 3): the `.version`→live knowledge lived duplicated across the
+    package / build-local / overlay-install sites; this is the one place that reads a `.version` out of a
+    big. Read-only — `.version` blobs are read straight from the archive at their offset (no temp, no
+    extract chatter). Only TOP-LEVEL `data\\<family>.version` is read (the stream-family redirects); the
+    per-map / UI `.version` files (`data\\maps\\…`, `data\\aptui\\…`) are deliberately skipped."""
+    sys.path.insert(0, str(LIB))
+    import bigextract
+    try:
+        ents = bigextract.entries(str(big))
+    except Exception:
+        return None
+    archived, manifests, vmeta = {}, {}, {}
+    for nm, foff, fsize in ents:
+        norm = nm.replace("\\", "/").lower()
+        parts = norm.split("/")
+        base = parts[-1]
+        archived[base] = nm
+        if base.endswith(".manifest"):
+            manifests[base[:-len(".manifest")]] = fsize
+        elif base.endswith(".version") and len(parts) <= 2 and (len(parts) == 1 or parts[0] == "data"):
+            vmeta[base[:-len(".version")]] = (foff, fsize)      # family -> where its bytes live
+    versions = {}
+    if vmeta:
+        with open(big, "rb") as f:
+            for family, (foff, fsize) in vmeta.items():
+                f.seek(foff)
+                versions[family] = f.read(fsize)
+    return {"archived": archived, "manifests": manifests, "versions": versions}
+
+
+def _version_postfix(raw) -> str:
+    """The stream postfix a `.version` file selects, from its RAW bytes (e.g. b'_mod\\n' → '_mod',
+    b'_common_2\\n' → '_common_2'). '' if absent/empty. One decoder for the live-stream rule."""
+    return (raw or b"").decode("latin1", "replace").strip()
+
+
+def _postfix_rank(pf: str) -> int:
+    """Order base/patch postfixes so the running patch wins: '_common' → 0, '_common_1' → 1,
+    '_common_2' → 2, '_1' → 1, '_2' → 2, '' → 0. The patch chain layers 1.0→1.1→1.2, so the highest rank
+    is the running 1.3 base stream (CLAUDE.md invariant 4). Overlay ('_mod') is handled separately."""
+    m = re.search(r"_(\d+)$", pf)
+    return int(m.group(1)) if m else 0
+
+
 def _install_overlay_stream(cfg: dict, stream: str):
     """Find, in the READ-ONLY game install, the patch-overlay big that provides the active top `stream`
     (e.g. `static_mod` lives in Patch103/102texturefix.big), and return
@@ -1294,40 +1483,21 @@ def _install_overlay_stream(cfg: dict, stream: str):
     case-insensitively (the patch ships `data\\Static_mod.*`; SI ships `data\\static_mod.*`) and keeps the
     big's exact casing for repacking. If several bigs provide the stream, picks the one whose manifest is
     largest (the complete top overlay) and says which. BYO/EA big is only READ — never modified in place."""
-    import sys as _sys
     (gi,) = _need(cfg, "game_install")
-    _sys.path.insert(0, str(LIB))
-    import bigextract
-    want = {ext: f"{stream}.{ext}".lower() for ext in _STREAM_EXTS}
     family = stream[:-len(_VERSION_POSTFIX)] if stream.endswith(_VERSION_POSTFIX) else stream
-    ver_want = f"{family}.version".lower()
     candidates = []   # (manifest_size, big, {ext->archived}, ver_archived, ver_bytes)
-    for big in sorted(Path(gi).rglob("*.big")):
-        try:
-            ents = bigextract.entries(big)
-        except Exception:
+    for big in _iter_bigs(gi):                                    # the ONE big-walk (invariant 3)
+        sc = _scan_big(big)                                       # the ONE big scanner (reads .version once)
+        if not sc:
             continue
-        found: dict = {}
-        ver_arch = None
-        msize = 0
-        for nm, foff, fsize in ents:
-            base = nm.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            for ext, target in want.items():
-                if base == target:
-                    found[ext] = nm
-                    if ext == "manifest":
-                        msize = fsize
-            if base == ver_want:
-                ver_arch = nm
-        if all(ext in found for ext in _STREAM_EXTS):
-            ver_bytes = None
-            if ver_arch is not None:
-                import tempfile as _tf
-                with _tf.TemporaryDirectory() as td:
-                    bigextract.extract(str(big), ver_arch, td)
-                    vp = Path(td) / Path(ver_arch.replace("\\", "/")).name
-                    ver_bytes = vp.read_bytes() if vp.exists() else None
-            candidates.append((msize, big, found, ver_arch, ver_bytes))
+        found = {ext: sc["archived"][f"{stream}.{ext}"]
+                 for ext in _STREAM_EXTS if f"{stream}.{ext}" in sc["archived"]}
+        if not all(ext in found for ext in _STREAM_EXTS):
+            continue
+        msize = sc["manifests"].get(stream, 0)
+        ver_arch = sc["archived"].get(f"{family}.version")       # exact archived name (keeps casing)
+        ver_bytes = sc["versions"].get(family)                   # RAW bytes, byte-faithful for repack
+        candidates.append((msize, big, found, ver_arch, ver_bytes))
     if not candidates:
         sys.exit(f"error: no big in the game install provides a complete '{stream}' stream "
                  f"(data\\{stream}.manifest/bin/relo/imp). Is this the right stream name for a "
@@ -1571,11 +1741,8 @@ def _write_local_readme(outdir: Path, name: str, cfg: dict, stream: str, base_bi
 
 
 # --- mod check: pre-flight validation (dangling refs / unknown fields / schema drift) -----
-# Benign startup/no-op notices to ignore. "Treating it as empty" covers the art/W3X file-not-found
-# notices (ART assets live in art streams not loaded for a gameplay compile; they resolve at runtime),
-# which the compiler itself continues past.
-_BENIGN_DIAG = ("XIncludingReader", "ExpressionEvaluator", "AudioCompiler", "linux-port",
-                "Base patch manifest", "Cached session data", "Treating it as empty")
+# (The benign-notice filter `_BENIGN_DIAG` and the shared error extractor live next to `_run`,
+# invariant 3 — mod check reuses them rather than re-deriving a second copy.)
 
 
 def _loaded_reference_types(cfg: dict) -> set:
@@ -1617,20 +1784,74 @@ def _find_id_line(src: Path, inst: str) -> int:
     return 0
 
 
+def _declared_block_text(src: Path, asset_id: str) -> str | None:
+    """The user's OWN top-level declaration block for `asset_id` in `src`, as text, or None if `src`
+    does not declare it. Reuses `_find_toplevel_block` — the single block extractor shared with
+    `mod add` / `inspect --source` (invariant 3), so 'what the user authored' is read one way."""
+    try:
+        lines = src.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    found = _find_toplevel_block(lines, asset_id, None)
+    if not found:
+        return None
+    _tag, s, e = found
+    return "\n".join(lines[s:e + 1])
+
+
+def _is_base_inherited(block: str | None, token: str) -> bool:
+    """True when a base-origin diagnostic is about something the user's override did NOT author — so the
+    fault lives in the unmodified EA base, not in this mod, and the engine tolerates it (proven: the
+    hitscan/fastbuild + 0031 overlays build these and run in-game). Decides it two ways, both decidable:
+    (1) the user does not declare the asset here at all (`block is None`) → inherited; (2) the asset is
+    an `inheritFrom` override whose body never mentions `token` → the flagged thing (an unnamed base
+    module's element name, or a dangling ref's instance name) was merged in from the base, untouched.
+    A REPLACE / fresh declaration (no `inheritFrom`), or any body that DOES name `token`, is the user's
+    own → NOT base-inherited (stays an error). Pure → unit-tested against the proven-working override
+    structure + a negative control. This narrows ERROR to the user's own faults; it does not widen the
+    check (invariant 2 / review rule #4 — no blanket suppression)."""
+    if block is None:
+        return True
+    if "inheritFrom=" not in block and 'inheritFrom "' not in block:
+        return False
+    return token not in block
+
+
+_UNNAMED_MODULE_RE = re.compile(r"GameObject (\S+) has an unnamed module (\S+) in file")
+
+
+def _actionable_hint(msg: str) -> str:
+    """A short fix hint appended to a known compiler-error message ('' otherwise). The message→hint map is
+    derived from the compiler source (ground truth: `GameObjectVerifier`), so the hint is correct wherever
+    the message appears; it is purely additive and never changes a diagnostic's severity. (A plain
+    duplicate-*id* module usually MERGES by id rather than erroring — finding 0001 — so this fires only on a
+    genuine same-name collision the joiner can't merge, where `joinAction` is exactly the fix.)"""
+    if "has 2 modules with the same name" in msg:
+        return ('  hint: a module id collides with an inherited one — mark the overriding module '
+                'xai:joinAction="Replace" to swap it (or "Remove" to drop the inherited one).')
+    return ""
+
+
 def _check_sources(cfg: dict, sources: list[Path], work: Path) -> list[tuple]:
     """Validate each source by compiling it and parsing diagnostics. Returns a list of
     (severity, file, line, message). Reuses `_compile_cmd` so validation sees exactly what a bake
-    compiles. Dangling references surface as the compiler's 'Unknown asset ... referenced from ...'
-    warnings; schema/unknown-field problems surface as Critical/Error lines (benign startup
-    notices filtered).
+    compiles, and `_error_lines` so 'what counts as a compiler error' is decided in ONE place
+    (invariant 3). Dangling references surface as the compiler's 'Unknown asset … referenced from …'
+    warnings; schema/unknown-field problems surface as Error/Critical/Exception lines.
 
-    The dangling-ref severity is **scope-driven, not category-driven**. An unknown ref is an ERROR only
-    when its target type is *verifiable here* = MODELED by OpenWrath (`our_type_hashes`) **and** present in
-    the loaded reference manifests (its owning stream is in scope). Both halves matter: art/texture/audio
-    types are unmodeled today AND their streams aren't loaded, so their refs are *unverifiable* → WARNING,
-    never a false abort. Computing the intersection (not just "modeled") keeps the self-heal honest — when
-    an art type is modeled, its refs only promote to errors once its stream is ALSO added to the reference
-    scope; model-only would otherwise re-create the false positive (finding 0015)."""
+    Severity is **scope-driven AND fault-attributed**, never category-driven or blanket:
+      • Dangling ref → ERROR only when its target type is *verifiable here* = MODELED by OpenWrath
+        (`our_type_hashes`) AND present in the loaded reference manifests (finding 0015). Art/texture/
+        audio types are unmodeled + their streams unloaded → *unverifiable* → WARNING.
+      • Even a verifiable dangling ref, and the GameObject-verifier's 'unnamed module' error, are
+        DOWNGRADED to a warning when they are inherited verbatim from the unmodified base of an
+        `inheritFrom` override (`_is_base_inherited`) — because the user cannot fix an EA base defect
+        and the engine tolerates it in-game. A ref/module the user's OWN source introduces still ERRORS
+        (the negative control). This kills the false positives that were forcing `--no-check`
+        (batch-1 D3a/D3b) without loosening the check: a real, user-introduced fault of the same shape
+        still aborts. (The brief's 'load the full static chain' remedy was tried and empirically does
+        NOT resolve these refs — the instances are in no static manifest; the real cause is base
+        source-drift, fixed here by fault attribution.)"""
     verifiable = set(our_type_hashes(cfg)) & _loaded_reference_types(cfg)
     issues: list[tuple] = []
     for src in sources:
@@ -1642,20 +1863,30 @@ def _check_sources(cfg: dict, sources: list[Path], work: Path) -> list[tuple]:
         for m in re.finditer(r"Unknown asset '([^']*)' referenced from '([^']*)'", text):
             ref, frm = m.group(1), m.group(2)
             frm_inst = frm.split(":", 1)[-1]
-            ref_type = ref.split(":", 1)[0]
+            ref_type, ref_inst = ref.split(":", 1)[0], ref.split(":", 1)[-1]
             sev = _ref_severity(ref_type, verifiable)
-            note = "" if sev == "error" else " (unverifiable — type's stream is outside mod check's reference scope)"
+            note = " (unverifiable — type's stream is outside mod check's reference scope)"
+            if sev == "error" and _is_base_inherited(_declared_block_text(src, frm_inst), ref_inst):
+                sev, note = "warn", " (inherited from the unmodified base — not introduced by this override)"
             issues.append((sev, str(src), _find_id_line(src, frm_inst),
-                           f"dangling reference: '{frm}' points at unknown asset '{ref}'" + note))
-        for m in re.finditer(r"(?:Critical|Error): (.+)", text):
-            msg = m.group(1).strip()
-            if any(b in msg for b in _BENIGN_DIAG):
+                           f"dangling reference: '{frm}' points at unknown asset '{ref}'"
+                           + ("" if sev == "error" else note)))
+        for msg in _error_lines(text):
+            um = _UNNAMED_MODULE_RE.search(msg)
+            if um:
+                goid, modname = um.group(1), um.group(2)
+                if _is_base_inherited(_declared_block_text(src, goid), modname):
+                    issues.append(("warn", str(src), _find_id_line(src, goid),
+                                   msg + " (stock base module left unnamed by EA — inherited, "
+                                   "harmless; names it only matters for modules YOU add)"))
+                    continue
+                issues.append(("error", str(src), _find_id_line(src, goid), msg))
                 continue
             line = 0
             idm = re.search(r"[A-Za-z]+:([A-Za-z0-9_]+)", msg)   # a Type:Instance named in the message
             if idm:
                 line = _find_id_line(src, idm.group(1))
-            issues.append(("error", str(src), line, msg))
+            issues.append(("error", str(src), line, msg + _actionable_hint(msg)))
     return issues
 
 
@@ -1749,25 +1980,6 @@ def cmd_mod_revert(args) -> int:
 # data graph instead of needing tribal knowledge of where everything lives. All are driven by
 # a shared manifest index built from the target mod's big.
 
-def _resolve_target_big(cfg: dict, target: str | None) -> tuple[Path, str]:
-    """Return (ada_1_Streams.big path, target name). If target is None, auto-detect the sole
-    installed mod; error (listing candidates) if there are zero or many."""
-    (mods,) = _need(cfg, "mods_dir")
-    mods = Path(mods)
-    if target:
-        big = mods / target / "ada_1_Streams.big"
-        if not big.exists():
-            sys.exit(f"error: no ada_1_Streams.big for target '{target}' at {big}")
-        return big, target
-    cands = [d for d in sorted(mods.iterdir()) if d.is_dir() and (d / "ada_1_Streams.big").exists()]
-    if len(cands) == 1:
-        return cands[0] / "ada_1_Streams.big", cands[0].name
-    if not cands:
-        sys.exit(f"error: no installed mod with an ada_1_Streams.big under {mods}")
-    sys.exit("error: multiple installed mods — pass --target <name>: "
-             + ", ".join(d.name for d in cands))
-
-
 def our_type_hashes(cfg: dict) -> dict:
     """Parse the compiler's native type registry (XmlCompiler/Plugin.cs) into {TypeName: TypeHash}.
 
@@ -1799,12 +2011,147 @@ def _extract(big: Path, needle: str, outdir: Path) -> None:
                    capture_output=True)
 
 
+def _active_mod_dirs(cfg: dict) -> list:
+    """Installed-mod dirs whose `add-config … \\Mods\\<name>\\` line is present in the ACTIVE master SkuDef
+    — i.e. the mods the engine loads right now. Reading the live SkuDef is what makes `streams`/locate flip
+    correctly across `mod activate`/`deactivate` (finding 0031). Returns [(name, dir)]; [] if none / no
+    SkuDef. Read-only."""
+    sk = cfg.get("install_skudef")
+    if not sk and cfg.get("game_install"):
+        found = find_install_skudef(Path(cfg["game_install"]))
+        sk = str(found) if found else None
+    mods = cfg.get("mods_dir")
+    if not sk or not Path(sk).exists() or not mods:
+        return []
+    out = []
+    for line in Path(sk).read_text(encoding="utf-8", errors="replace").splitlines():
+        if "add-config" not in line.lower():
+            continue
+        m = re.search(r"[\\/]mods[\\/]([^\\/]+)[\\/]", line, re.I)
+        if m:
+            d = Path(mods) / m.group(1)
+            if d.is_dir():
+                out.append((m.group(1), d))
+    return out
+
+
+def _live_rank(pf: str):
+    """Precedence of a `.version` postfix for deciding the LIVE stream, read from the actual bytes:
+    `_mod` (an overlay that REPLACES the base chain — 0016/0017) outranks the patch chain; within the
+    chain, higher `_common_N` wins (the running patch, invariant 4); bare base lowest. An ACTIVE user-mod
+    overlay is resolved BEFORE this (it wins its family per 0017)."""
+    if pf == _VERSION_POSTFIX:            # '_mod' — an overlay postfix
+        return (2, 0)
+    m = re.search(r"_(\d+)$", pf)
+    return (1, int(m.group(1))) if m else (0, 0)
+
+
+def _live_streams(cfg: dict) -> dict:
+    """Resolve the LIVE stream per family by READING the `.version` bytes in the bigs the install actually
+    loads — never from the write-time `_VERSION_POSTFIX` constant. For each family: an ACTIVE overlay mod
+    that ships `<family>.version` WINS that family (finding 0017 — this is what flips on activate/
+    deactivate); otherwise the highest-precedence base/patch postfix (`_live_rank`). Returns
+    {'skudef', 'active_mods', 'families': {fam: {'live_stream', 'live_postfix', 'via' ('overlay:<mod>' |
+    'base'), 'providers': [(big_name, source_label)], 'redirects': [(postfix, source_label, big_name)],
+    'conflict': [mods] }}}. Where two active overlays claim one family, reports the conflict (0017 mutual
+    exclusivity) rather than asserting a winner. Read-only; reuses the one `_scan_big`."""
+    gi = cfg.get("game_install")
+    active = _active_mod_dirs(cfg)
+    active_names = {n for n, _ in active}
+    stream_providers: dict = {}                      # stream_name -> [(big_name, label, is_user_mod)]
+    fam_redirects: dict = {}                          # family -> [(postfix, label, big_name, is_user_mod)]
+
+    def ingest(big, label, is_user_mod):
+        sc = _scan_big(big)
+        if not sc:
+            return
+        for stream, _sz in sc["manifests"].items():
+            stream_providers.setdefault(stream, []).append((big.name, label, is_user_mod))
+        for fam, raw in sc["versions"].items():
+            fam_redirects.setdefault(fam, []).append((_version_postfix(raw), label, big.name, is_user_mod))
+
+    for big in _iter_bigs(gi):
+        ingest(big, "install", False)
+    for name, d in active:
+        for big in _iter_bigs(d):
+            ingest(big, f"mod:{name}", True)
+
+    families: dict = {}
+    for fam, reds in sorted(fam_redirects.items()):
+        user = sorted({(pf, lbl.split(":", 1)[1]) for pf, lbl, _b, ism in reds if ism})
+        conflict = sorted({mod for _pf, mod in user}) if len(user) > 1 else []
+        if user:                                     # an active overlay mod owns this family (0017)
+            live_pfs = [user[0][0]]
+            via = f"overlay:{user[0][1]}"
+        else:
+            all_pf = {pf for pf, *_ in reds}
+            top = max(_live_rank(pf) for pf in all_pf)
+            live_pfs = sorted(pf for pf in all_pf if _live_rank(pf) == top)   # may tie (e.g. _common_N + _english_N)
+            via = "base" if len(live_pfs) == 1 else "base (multiple live — language / load-order)"
+        live_streams = [f"{fam}{pf}" for pf in live_pfs]
+        providers = []
+        for ls in live_streams:
+            for (b, l, _m) in stream_providers.get(ls, []):
+                if (b, l) not in providers:
+                    providers.append((b, l))
+        families[fam] = {
+            "live_stream": live_streams[0], "live_streams": live_streams, "via": via,
+            "providers": providers,
+            "redirects": sorted({(pf, lbl, b) for pf, lbl, b, _m in reds}),
+            "conflict": conflict,
+        }
+    return {"skudef": cfg.get("install_skudef"), "active_mods": sorted(active_names),
+            "families": families, "stream_providers": stream_providers}
+
+
+def _locate_stream_big(cfg: dict, stream: str, target: str | None):
+    """Find a `.big` holding `<stream>.manifest`, reusing the one `_scan_big`. With `target`: that installed
+    mod's dir (so a specific mod's stream is reachable). Without: the game install + ALL installed mods, so
+    BASE streams (`static_common`, `global_common_2`, …) and live overlays are reachable — not just an
+    `ada_1_Streams.big` mod. On >1 provider, prefers an ACTIVE overlay mod (the live one, finding 0017)
+    else the largest manifest, and `vlog`s the others (engine precedence among base bigs is load-order; we
+    do not silently assert one). Returns (big, source_label). Read-only."""
+    gi, mods = cfg.get("game_install"), cfg.get("mods_dir")
+    active_dirs = {str(d.resolve()) for _n, d in _active_mod_dirs(cfg)}
+    cands = []                                        # (is_active, size, big, label)
+    if target:
+        tdir = Path(mods) / target if mods else None
+        if not tdir or not tdir.is_dir():
+            sys.exit(f"error: no installed mod dir for target '{target}' under {mods or '(mods_dir unset)'}.")
+        roots = [tdir]
+    else:
+        roots = [r for r in (gi, mods) if r]
+    for big in _iter_bigs(*roots):
+        sc = _scan_big(big)
+        if not sc or stream not in sc["manifests"]:
+            continue
+        is_active = any(str(big.resolve()).startswith(a) for a in active_dirs)
+        if target:
+            label = f"mod:{target}"
+        elif gi and str(big.resolve()).startswith(str(Path(gi).resolve())):
+            label = "install"
+        else:
+            label = f"mod:{big.parent.name}"
+        cands.append((is_active, sc["manifests"][stream], big, label))
+    if not cands:
+        where = f"mod '{target}'" if target else "the game install or installed mods"
+        sys.exit(f"error: no big provides '{stream}.manifest' in {where}. "
+                 f"Run `openwrath streams` to see which streams exist and which are live.")
+    cands.sort(key=lambda c: (c[0], c[1]), reverse=True)   # active overlay first, then largest manifest
+    _active, _size, big, label = cands[0]
+    if len(cands) > 1:
+        vlog(f"  {len(cands)} bigs provide '{stream}'; using {big.name} ({label}"
+             f"{', active overlay' if _active else ', largest'}); others: "
+             + ", ".join(b.name for (_a, _s, b, _l) in cands[1:]))
+    return big, label
+
+
 def load_stream_index(cfg: dict, target: str | None, stream: str) -> dict:
     """Extract the stream's manifest (only — fast) and build an index of every asset:
     full name ('Type:Instance'), split type/inst, and outgoing (tid,iid) references.
     Returns {entries, by_iid, by_name, big, target, stream}."""
     import struct, tempfile, shutil, time
-    big, target = _resolve_target_big(cfg, target)
+    big, target = _locate_stream_big(cfg, stream, target)
     vlog(f"target: {target}  big: {big}  stream: {stream}")
     td = Path(tempfile.mkdtemp(prefix="openwrath-idx-"))
     t0 = time.time()
@@ -1815,6 +2162,14 @@ def load_stream_index(cfg: dict, target: str | None, stream: str) -> dict:
             sys.exit(f"error: stream '{stream}' not found in {big.name} (extract empty). "
                      f"Streams live as data\\<stream>.manifest inside the big.")
         b = mp.read_bytes()
+        # Base/patch stream manifests are RefPack-compressed inside their bigs (installed-mod overlay
+        # streams are stored raw). Decompress via the shared codec so a base stream (static_common_2, …)
+        # indexes the same as an overlay — reusing refpack.is_refpack (one authority, invariant 3; the
+        # same step cmd_verify does).
+        sys.path.insert(0, str(LIB))
+        import refpack
+        if refpack.is_refpack(b):
+            b, _ = refpack.decompress(b)
         h = struct.unpack_from("<11I", b, 4)
         n, arsz, rmsz = h[2], h[7], h[8]
         refbuf_start = MANIFEST_V5_HDR + n * MANIFEST_ENTRY       # AssetRefBuf begins after the entry table
@@ -1872,17 +2227,93 @@ def _resolve_asset(idx: dict, asset: str, want_type: str | None = None) -> list[
     return exact if exact else hits
 
 
+def _find_hits(idx: dict, text: str, want_type: str | None) -> list[dict]:
+    """THE find filter (single source of truth, invariant 3): the entries in `idx` whose instance name
+    contains `text` (optionally restricted to `want_type`), one per unique full name, name-sorted. Both the
+    human (`find`) and machine (`find --json`) paths consume this, so they can never return different asset
+    sets (the Phase-0 parity gate)."""
+    text = (text or "").lower()
+    wt = (want_type or "").lower()
+    chosen: dict = {}                                 # full name -> first matching entry (dedupe on name)
+    for e in idx["entries"]:
+        if e["inst"] and text in e["inst"].lower() and (not wt or (e["type"] and e["type"].lower() == wt)):
+            chosen.setdefault(e["name"], e)
+    return [chosen[nm] for nm in sorted(chosen)]
+
+
+def _find_hit_json(idx: dict, e: dict) -> dict:
+    """The stable machine shape for one find hit (consumed by the Blender browser — keep keys stable)."""
+    return {"name": e["name"], "type": e["type"], "instance": e["inst"],
+            "stream": idx["stream"], "big": idx["big"].name}
+
+
 def cmd_find(args) -> int:
     idx = load_stream_index(read_config(), args.target, args.stream)
-    text = args.text.lower()
-    want_type = (args.type or "").lower()
-    names = sorted({
-        e["name"] for e in idx["entries"]
-        if e["inst"] and text in e["inst"].lower()
-        and (not want_type or (e["type"] and e["type"].lower() == want_type))
-    })
-    for nm in names:
-        print(nm)
+    hits = _find_hits(idx, args.text, args.type)
+    if getattr(args, "json", False):
+        import json
+        print(json.dumps([_find_hit_json(idx, e) for e in hits], indent=2))
+        return 0
+    for e in hits:
+        print(e["name"])
+    return 0
+
+
+def _streams_json(info: dict) -> list[dict]:
+    """The stable machine shape for `streams --json` (consumed by the Blender stream dropdown — keep keys
+    stable): one object per family with its LIVE stream, whether an active overlay owns it (finding 0017),
+    and the bigs that provide the live stream. Derived from the same `_live_streams` result the human path
+    prints, so the two never drift (single source of truth, invariant 3)."""
+    out = []
+    for fam, d in sorted(info["families"].items()):
+        out.append({
+            "family": fam,
+            "live_stream": d["live_stream"],
+            "is_overlay_active": d["via"].startswith("overlay:"),
+            "bigs": [b for b, _label in d["providers"]],
+        })
+    return out
+
+
+def cmd_streams(args) -> int:
+    """List the game's stream families and mark which stream is LIVE (what the engine loads), read from the
+    actual data\\<family>.version bytes in the loaded bigs — flips correctly across mod activate/deactivate."""
+    cfg = read_config()
+    info = _live_streams(cfg)
+    if getattr(args, "json", False):
+        import json
+        print(json.dumps(_streams_json(info), indent=2))
+        return 0
+    sku = info["skudef"]
+    print(f"master SkuDef: {Path(sku).name if sku else '(not set — run `openwrath detect`)'}")
+    print(f"active overlay mod(s): {', '.join(info['active_mods']) or '(none)'}")
+    fams = info["families"]
+    if not fams:
+        print("\nno stream families found (no data\\<family>.version in the game bigs).")
+        return 0
+    print("\nstream families — LIVE = what the engine loads (read from data\\<family>.version):")
+    for fam, d in sorted(fams.items()):
+        via = d["via"]
+        tag = (f"overlay '{via.split(':', 1)[1]}' (active — wins per finding 0017)"
+               if via.startswith("overlay:") else via)
+        print(f"  {fam:<14} LIVE  {', '.join(d['live_streams']):<24} [{tag}]")
+        if d["conflict"]:
+            print(f"      ⚠ CONFLICT: active overlays {d['conflict']} both claim '{fam}' — "
+                  f"static overlays are MUTUALLY EXCLUSIVE (finding 0017); only one wins.")
+        if args.all or len(d["providers"]) > 1:
+            print("      provided by: "
+                  + (", ".join(f"{b} ({l})" for b, l in d["providers"]) or "(no manifest found?)"))
+        if args.all:
+            print("      .version redirects: "
+                  + ", ".join(f"{pf or '(base)'} ← {b} [{l}]" for pf, l, b in d["redirects"]))
+    all_streams = sorted(info["stream_providers"])
+    content = [s for s in all_streams
+               if "common" in s or "english" in s or s.endswith("_mod") or s in ("worldbuilder", "metagame")]
+    shown = all_streams if args.all else content
+    print("\ngameplay/content streams to search (pass to --stream):\n  " + ", ".join(shown))
+    if not args.all and len(all_streams) > len(content):
+        print(f"  (+{len(all_streams) - len(content)} UI/apt streams — `openwrath streams --all` to list them)")
+    print("e.g.  openwrath find Avatar --stream static_common_2    (search a specific stream)")
     return 0
 
 
@@ -2043,10 +2474,30 @@ def cmd_inspect(args) -> int:
                  % (args.asset, ", ".join(sorted(e["name"] for e in hits))))
     inst = hits[0]["inst"]
     big, stream = idx["big"], idx["stream"]
+    # Signpost WHICH stream we read (to stderr, so it never corrupts the XML on stdout). A desync here is
+    # a property of this installed overlay, not a decompiler bug — naming the source makes that legible
+    # and points at the --stream override / the clean base stream (D4a).
+    print(f"inspect: reading '{inst}' from stream '{stream}' in {big.name}", file=sys.stderr)
     cdir, _hit = ensure_stream_cache(big, stream, idx["target"], args.no_cache)
     man = cdir / f"{stream}.manifest"
     if not man.exists() or man.stat().st_size == 0:
         sys.exit(f"error: could not extract stream '{stream}' from {big.name}.")
+    # Base/patch stream files are RefPack-compressed inside their bigs (overlay/mod streams are raw); the
+    # decompiler needs them raw. Decompress all four into a work dir via the shared codec (the step `verify`
+    # does) so inspect reaches base streams too — invariant 3, reuses refpack.is_refpack.
+    rawdir = None
+    sys.path.insert(0, str(LIB))
+    import refpack
+    if refpack.is_refpack(man.read_bytes()):
+        rawdir = Path(tempfile.mkdtemp(prefix="openwrath-inspect-raw-"))
+        for ext in _STREAM_EXTS:
+            src = cdir / f"{stream}.{ext}"
+            if not src.exists():
+                continue
+            data = src.read_bytes()
+            (rawdir / f"{stream}.{ext}").write_bytes(
+                refpack.decompress(data)[0] if refpack.is_refpack(data) else data)
+        man = rawdir / f"{stream}.manifest"
     dec = Path(tempfile.mkdtemp(prefix="openwrath-inspect-"))
     try:
         rm = f'{Path(bm) / "global_common_2.manifest"};{Path(bm) / "static_common_2.manifest"}'
@@ -2061,17 +2512,24 @@ def cmd_inspect(args) -> int:
         xmls = glob.glob(str(dec / "*.xml"))
         if not xmls:
             sys.exit(f"error: decompile produced no XML for '{inst}'.\n"
-                     f"{r.stdout[-800:]}{r.stderr[-400:]}")
+                     f"{_compiler_error(r)}")
         # decompile-stream names each file "<Type>.<Instance>.xml"; a --only name can match
         # several types, so pick the one for the resolved asset's type.
         typ = hits[0]["type"]
         want_name = f"{typ}.{inst}.xml".lower() if typ else None
         pick = (next((x for x in xmls if Path(x).name.lower() == want_name), None)
                 or next((x for x in xmls if inst.lower() in Path(x).name.lower()), xmls[0]))
-        sys.stdout.write(Path(pick).read_text(encoding="utf-8", errors="replace"))
+        xml = Path(pick).read_text(encoding="utf-8", errors="replace")
+        if "<RawAsset" in xml and "desync" in xml:
+            print(f"inspect: '{inst}' DESYNCED in stream '{stream}' (decoded as <RawAsset>). This is usually "
+                  f"the installed overlay, not a decompiler bug — the same asset decodes cleanly from the base "
+                  f"stream. Try: --stream static_common (or --no-cache if the cache is stale).", file=sys.stderr)
+        sys.stdout.write(xml)
         return 0
     finally:
         shutil.rmtree(dec, ignore_errors=True)
+        if rawdir is not None:
+            shutil.rmtree(rawdir, ignore_errors=True)
         if args.no_cache:
             shutil.rmtree(cdir, ignore_errors=True)
 
@@ -2152,7 +2610,7 @@ def cmd_verify(args) -> int:
             if typed:
                 result_lines = typed
         if not result_lines:
-            sys.stderr.write(r.stdout[-1200:] + r.stderr[-600:])
+            sys.stderr.write(_compiler_error(r) + "\n")
             sys.exit(f"error: verify produced no per-asset result for '{args.asset}' "
                      f"(stream '{stream}', big {big.name}).")
         for ln in result_lines:
@@ -2260,15 +2718,12 @@ def _merge_stringhashes(paths) -> dict:
     """Union many per-file StringHashes.xml tables into {hash(int): text(str)}. Visited in sorted
     path order; the FIRST text seen for a hash wins (deterministic). A later, different text for the
     same hash is a genuine collision in the source data — logged to stderr, original kept."""
-    import xml.etree.ElementTree as ET
     merged: dict = {}
     for t in sorted(set(str(p) for p in paths)):
-        try:
-            tree = ET.parse(t)
-        except (ET.ParseError, OSError) as e:
-            vlog(f"  skip unparseable StringHashes table {t}: {e}")
+        root = _parse_xml(t, strict=False)   # optional table: skip (never abort) if missing/unparseable
+        if root is None:
             continue
-        for el in tree.iter():
+        for el in root.iter():
             if el.tag.split("}")[-1] != "StringAndHash":
                 continue
             h, txt = el.get("Hash"), el.get("Text")
@@ -2766,7 +3221,7 @@ def _decode_model(cfg: dict, container: str, stream: str, no_cache: bool) -> tup
             vlog("  " + " ".join(argv))
             proc = bcli.run_decode(argv)
             if proc.returncode != 0:
-                sys.stderr.write(proc.stdout[-1500:] + proc.stderr[-800:])
+                sys.stderr.write(_compiler_error(proc) + "\n")
                 sys.exit(f"error: decode failed for '{name}' (rc={proc.returncode}).")
 
         def decode_optional(name: str) -> bool:
@@ -2780,7 +3235,7 @@ def _decode_model(cfg: dict, container: str, stream: str, no_cache: bool) -> tup
             vlog("  " + " ".join(argv))
             proc = bcli.run_decode(argv)
             if proc.returncode != 0:
-                vlog(proc.stdout[-600:] + proc.stderr[-400:])
+                vlog(_compiler_error(proc))
             return proc.returncode == 0
 
         print(f"decoding container '{container}' from stream '{stream}' ...")
@@ -2841,6 +3296,14 @@ def cmd_blender_model(args) -> int:
     cfg = read_config()
     stream = args.stream or "static_common"
     cxml, outdir, nrefs = _decode_model(cfg, args.container, stream, args.no_cache)
+    if getattr(args, "json", False):
+        import json
+        # The clean seam for the in-Blender browser (Phase 1): the add-on reads the container XML path
+        # from here instead of scraping the human "-> {cxml}" line (blender-integration.md §3). Progress
+        # chatter from _decode_model already went to stdout above; emit the machine record last on its own
+        # line so a json.loads of the final line is stable.
+        print("\n" + json.dumps({"container_xml": str(cxml), "outdir": str(outdir), "refs": nrefs}))
+        return 0
     print(f"\n✓ decoded '{args.container}' (+ {nrefs} referenced asset(s)) into:\n  {outdir}")
     print(f"\nin Blender:  File > Import > OpenWrath Model (.xml)  ->  {cxml}")
     print("  (enable the add-on first with: openwrath blender install)")
@@ -2937,7 +3400,7 @@ def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = F
                      f"demand / as a loose file — no embedded payload to format-match). The "
                      f"record-overlay route targets embedded Texture records (findings 0024/0030).")
         if not txml.exists():
-            sys.stderr.write(proc.stdout[-1200:] + proc.stderr[-600:])
+            sys.stderr.write(_compiler_error(proc) + "\n")
             sys.exit(f"error: no Texture record named '{name}' decoded from '{stream}' "
                      f"(rc={proc.returncode}). Try `openwrath find {name} --type Texture`, "
                      f"or pass --stream <stream>.")
@@ -3133,7 +3596,7 @@ def _encode_image_to_dds(img_path: str, out_path, *, fourcc: str, mips: int,
         vlog("  encode: " + " ".join(argv))
         if r.returncode != 0 or not out_path.exists():
             sys.exit(f"error: DDS encode failed ({enc['kind']}, rc={r.returncode}):\n"
-                     f"{r.stdout[-800:]}{r.stderr[-800:]}")
+                     f"{_compiler_error(r)}")
     finally:
         if tmp:
             try:
@@ -3502,11 +3965,23 @@ def main() -> int:
     dea.add_argument("--force", action="store_true", help="deactivate even if the game appears to be running")
     dea.set_defaults(func=cmd_mod_deactivate)
 
-    # discovery commands (read the installed stream; help you find what to mod + what it touches)
+    # stream explorer: list stream families + which are LIVE (read from data\<family>.version)
+    strm = sub.add_parser("streams", parents=[common],
+                          help="list stream families and mark which stream each engine loads (LIVE)")
+    strm.add_argument("--all", action="store_true",
+                      help="also show every provider big + the .version redirects per family")
+    strm.add_argument("--json", action="store_true",
+                      help="emit a stable JSON list [{family, live_stream, is_overlay_active, bigs}] "
+                           "(for tools/the Blender add-on); human output is unchanged by default")
+    strm.set_defaults(func=cmd_streams)
+
+    # discovery commands (read a stream; help you find what to mod + what it touches)
     def _disc(name, help):
         p = sub.add_parser(name, parents=[common], help=help)
-        p.add_argument("--target", help="installed mod to read (default: the sole installed mod)")
-        p.add_argument("--stream", default="static_mod", help="linked stream to read (default: static_mod)")
+        p.add_argument("--target", help="installed mod to read a stream from (default: auto-locate the "
+                       "stream in the game install + active mods; see `openwrath streams`)")
+        p.add_argument("--stream", default="static_mod", help="stream to read — an overlay (static_mod) "
+                       "OR a base stream (static_common_2, global_common_2, …); `openwrath streams` lists them")
         p.add_argument("--type", help="restrict to an asset type, e.g. GameObject (disambiguates a shared name)")
         return p
     ins = _disc("inspect", "decompile + print ONE asset from the installed stream")
@@ -3518,6 +3993,9 @@ def main() -> int:
     ins.set_defaults(func=cmd_inspect)
     fnd = _disc("find", "list assets whose name contains TEXT")
     fnd.add_argument("text", help="substring to match in the instance name")
+    fnd.add_argument("--json", action="store_true",
+                     help="emit a stable JSON list [{name, type, instance, stream, big}] (for tools/the "
+                          "Blender add-on); the same asset set as the human output, which is unchanged")
     fnd.set_defaults(func=cmd_find)
     use = _disc("uses", "list assets that REFERENCE an asset (reverse refs)")
     use.add_argument("asset", help="instance name, e.g. NODVenomLocomotor")
@@ -3542,6 +4020,9 @@ def main() -> int:
                           help="decode a container + hierarchy + meshes into the local dir for import")
     blm.add_argument("container", help="W3DContainer asset name, e.g. NUREDEEMER_SKN")
     blm.add_argument("--stream", help="base stream to decode from (default: static_common)")
+    blm.add_argument("--json", action="store_true",
+                     help="emit a final JSON line {container_xml, outdir, refs} (the clean seam the "
+                          "Blender browser imports from); progress chatter still goes to stdout above it")
     blm.add_argument("--no-cache", dest="no_cache", action="store_true",
                      help="bypass the extracted-stream cache (always re-extract)")
     blm.set_defaults(func=cmd_blender_model)

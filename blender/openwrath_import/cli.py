@@ -216,6 +216,22 @@ def run_texture_override(ow_cmd, project, record_to_image, *, stream=None, solid
         ) from e
 
 
+def run_openwrath(ow_cmd, sub_args, *, timeout: int = 1800) -> subprocess.CompletedProcess:
+    """Spawn a generic ``openwrath <sub_args>`` modkit invocation (e.g. the texture→in-game packaging
+    chain: ``mod build-local --install`` then ``mod activate``). The single place such a chain shells out,
+    symmetric to :func:`run_texture_override` — the CLI owns all packaging/overlay/SkuDef work, the add-on
+    only sequences the existing commands and relays their output (invariant 3)."""
+    cmd = ow_cmd if isinstance(ow_cmd, list) else _split_cmd(ow_cmd)
+    argv = list(cmd) + list(sub_args)
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=_decode_env())
+    except FileNotFoundError as e:
+        raise DecompileError(
+            f"could not launch the openwrath CLI ({argv[0]!r}): {e}. "
+            f"Set the CLI path in the dialog."
+        ) from e
+
+
 def compile_asset(bab_cmd, xml, *, dataroot, outdir, schema, ref_manifests=None,
                   timeout: int = 600) -> subprocess.CompletedProcess:
     """Compile one authoring XML via :func:`build_compile_argv` / the shared env. The single
