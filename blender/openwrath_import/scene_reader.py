@@ -369,8 +369,23 @@ def readback_collision_box(empty: bpy.types.Object) -> tuple:
 
 def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
     """Live armature rest bones → ``list[w3x_xml.Pivot]`` aligned to the capture's pivot order
-    (the edited path — stated, LOSSY). Each capture pivot index is matched to the live bone by the
-    importer's ``bone_name_map`` name; a missing/renamed bone keeps the stashed pivot's values."""
+    (the edited path — stated tier, float32-precision; never byte-exact). Each capture pivot index
+    is matched to the live bone by the importer's ``bone_name_map`` name; a missing/renamed bone
+    keeps the stashed pivot's values.
+
+    Faithful per pivot to float32 (finding 0040): the inverse used here —
+    ``local = parent.matrix_local⁻¹ @ bone.matrix_local`` then translation + quaternion — recovers
+    the EXACT pivot transform because the importer now carries each pivot's FULL rest rotation onto
+    its bone (``build_armature`` sets ``EditBone.matrix``, not just head/tail; the bone's roll used
+    to default to 0, silently dropping any rotation component that twisted about the bone's own Y
+    axis — up to a 90° error for a pure-Y rotation). So a no-op edit round-trips every UNtouched
+    pivot within ~0.02° (the float32 floor); the decidable guard is
+    ``tests/test_skeleton_roundtrip.py``. ``bone.matrix_local`` is float32, so this stays
+    float32-precision — the edited skeleton is honestly stated-tier, not byte-exact (the UNMODIFIED
+    skeleton stays byte-exact via the verbatim-stash + fingerprint path, not this function).
+
+    A missing/renamed bone keeps the stashed value (honest: cannot read what is gone); detecting a
+    structural edit (dropped/renamed pivot) and failing loud there is a Phase-2 concern (0040)."""
     from mathutils import Matrix
     hier = wx.hierarchy_from_capture(cap)
     names = sb.bone_name_map(hier)  # pivot index -> bone name (as the importer created them)
@@ -433,8 +448,8 @@ def export_stash_datablock(idblock, kind: str) -> tuple[wx.AssetCapture, str, st
                 "edited collision box (center/extent from live empty) — NOT byte-exact")
     if cap.asset_type == "W3DHierarchy":
         return (wx.rewrite_hierarchy(cap, readback_hierarchy(idblock, cap)), "stated",
-                "edited skeleton (rebuilt from live armature; LOSSY — the viewer armature is a "
-                "reduced visualisation of the pivots) — NOT byte-exact")
+                "edited skeleton (rebuilt from live armature; per-pivot transforms faithful to "
+                "float32 — finding 0040) — NOT byte-exact")
     if cap.asset_type == "W3DContainer":
         return (wx.rewrite_container(cap, readback_container(idblock, cap)), "stated",
                 "edited container (membership/bindings from live collection) — NOT byte-exact")

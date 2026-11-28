@@ -847,9 +847,11 @@ def rewrite_collision_box(cap: AssetCapture, center: "Vec3", extent: "Vec3") -> 
 
 def rewrite_hierarchy(cap: AssetCapture, pivots: list["Pivot"]) -> AssetCapture:
     """Return a capture with each ``<Pivot>``'s ``<Translation>``/``<Rotation>`` set from live
-    armature bones (the edited path — stated tier, LOSSY: the viewer armature is a reduced
-    visualisation of the pivots). Name / Parent / FixupMatrix are carried through from the stash;
-    pivots are matched to ``<Pivot>`` nodes by order."""
+    armature bones (the edited path — stated tier, float32-precision; never byte-exact). The
+    per-pivot transforms are faithful to float32 (finding 0040: the importer now carries each
+    pivot's full rest rotation onto its bone, incl. the roll that was formerly dropped). Name /
+    Parent / FixupMatrix are carried through from the stash; pivots are matched to ``<Pivot>``
+    nodes by order."""
     out_children = []
     idx = 0
     for c in cap.node.children:

@@ -348,5 +348,31 @@ why the viewer is stated-tier and why the fix was proven by *symmetry*, not a ch
 
 ---
 
+## On a no-oracle frontier, the fixture must be chosen to BREAK the plausible bug (finding 0040)
+
+The skeleton round-trip (W3DHierarchy, [0040](../findings/0040-blender-edited-skeleton-export-drops-bone-roll.md)) is a
+§4 frontier case — no byte oracle for a new/edited skeleton — so the gate *is* the correctness story. The trap it
+exposed is the §1 **coverage** blind spot operating on a hand-made gate corpus: all the pre-existing skeleton fixtures
+rotated pivots only about **Z**, and a Z rotation happens to survive Blender's roll=0 bone convention. The real bug —
+the importer dropped bone **roll**, so any rotation twisting about the bone's own Y axis was lost up to 90° — was
+**invisible to every existing fixture**. A gate built only from them would have been a rubber stamp: green, and wrong.
+
+Two rules, reinforcing the ones above:
+
+- **Pick the fixture to break the bug you can plausibly have, not a "representative" one.** The decisive fixture
+  (`ow_test_rot_skel.xml`) carries a pure-**Y-twist** and a **compound** rotation precisely because those are the
+  cases the plausible failure (dropped roll) corrupts. "Representative" inputs certify the easy paths; **adversarial**
+  inputs are what a frontier gate is for. Confirmed: with the fix reverted, the gate fails loudly only on the Y-twist /
+  compound pivots; the Z-only fixtures pass either way.
+- **Every frontier gate carries a self-proof it is not vacuous.** 0040's gate perturbs a known pivot and asserts the
+  comparator reports it (field + magnitude named), and that an identical input yields zero divergences. Without that,
+  "the gate is green" and "the gate cannot fail" are indistinguishable — the exact failure mode of the change-detector
+  test, one level up.
+
+The through-line: where the oracle is absent, its job falls to the corpus and the comparator — and both must be built
+by someone asking *how would this be wrong?*, not *does this pass?*
+
+---
+
 *This is living guidance, written alongside the tooling. It exists because the project's speed depends on the
 oracle — and keeping that speed safe depends on knowing exactly what the oracle cannot see.*

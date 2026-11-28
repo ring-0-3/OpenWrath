@@ -675,12 +675,29 @@ def build_armature(hier: wx.Hierarchy,
         for i, p in enumerate(hier.pivots):
             eb = ebs.new(bone_names[i])
             head = worlds[i].translation
-            # Orient the bone along its own local Y so rotation is visible.
+            # Orient the bone along its own local Y so rotation is visible and give it a
+            # non-zero display length (_BONE_LEN). This sets head + length; the FULL
+            # orientation (including the twist/roll about Y) is applied next.
             direction = worlds[i].to_3x3() @ Vector((0.0, 1.0, 0.0))
             if direction.length < 1e-8:
                 direction = Vector((0.0, 1.0, 0.0))
             eb.head = head
             eb.tail = head + direction.normalized() * _BONE_LEN
+            # Carry the pivot's FULL rest rotation onto the bone (finding 0040). A Blender bone
+            # stored by head/tail alone keeps only its Y direction; the twist about that Y axis
+            # is the bone ROLL, which defaults to 0 — so a pivot rotation with a Y-twist component
+            # (e.g. a pure rotation about Y, a compound rotation) was SILENTLY DROPPED on import
+            # and unrecoverable on readback (measured: a 90-deg-about-Y pivot read back as identity;
+            # a compound rotation lost 65.8 deg). Setting ``eb.matrix`` to the pivot's world
+            # rotation makes ``bone.matrix_local == worlds[i]`` (full rotation, head preserved,
+            # display length preserved by the setter), so the inverse readback recovers the exact
+            # (translation, rotation) per pivot — the no-op skeleton round-trip is now faithful to
+            # float32 (verification-blind-spots §4: the one decidable anchor on this frontier).
+            # worlds[i] is translation+rotation only (hierarchy pivots carry no scale), so its 3x3
+            # is an orthonormal rotation — a valid bone orientation, not a shear.
+            rest = worlds[i].to_3x3().to_4x4()
+            rest.translation = head
+            eb.matrix = rest
             created.append(eb)
         for i, p in enumerate(hier.pivots):
             if 0 <= p.parent < len(created):

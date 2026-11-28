@@ -4,7 +4,7 @@
 #   blender/tests/run_tests.sh
 #
 #   1-4.   Pure-python tiers   — system python3, no Blender needed (always run).
-#   5-14.  Blender gates       — the decidable gates, under Blender's bundled python.
+#   5-15.  Blender gates       — the decidable gates, under Blender's bundled python.
 #                                Skipped (not failed) if `blender` is not on PATH.
 #                                Gates 8 + 14's compile step also need the Debug/ compiler +
 #                                `dotnet` (else that step skips).
@@ -15,23 +15,23 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLENDER_DIR="$(dirname "$HERE")"
 
-echo "== [1/14] parser tests (system python) =="
+echo "== [1/15] parser tests (system python) =="
 python3 "$HERE/test_parser.py"
 
 echo
-echo "== [2/14] texture decidable-anchor tests (system python) =="
+echo "== [2/15] texture decidable-anchor tests (system python) =="
 python3 "$HERE/test_textures.py"
 
 echo
-echo "== [3/14] exporter capture/writer tests (system python) =="
+echo "== [3/15] exporter capture/writer tests (system python) =="
 python3 "$HERE/test_export.py"
 
 echo
-echo "== [4/14] asset-browser thin-front-end tests (system python) =="
+echo "== [4/15] asset-browser thin-front-end tests (system python) =="
 python3 "$HERE/test_browser.py"
 
 echo
-echo "== [5/14] self-consistency gate (Blender) =="
+echo "== [5/15] self-consistency gate (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_self_consistency.py"
 else
@@ -39,7 +39,7 @@ else
 fi
 
 echo
-echo "== [6/14] exporter round-trip gate: unmodified byte-exact tier + edit detection (Blender) =="
+echo "== [6/15] exporter round-trip gate: unmodified byte-exact tier + edit detection (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_export_roundtrip.py"
 else
@@ -47,7 +47,7 @@ else
 fi
 
 echo
-echo "== [7/14] browser self-consistency gate: browser import == CLI import, same scene (Blender) =="
+echo "== [7/15] browser self-consistency gate: browser import == CLI import, same scene (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_browser_selfconsistency.py"
 else
@@ -55,7 +55,7 @@ else
 fi
 
 echo
-echo "== [8/14] edited-export compile gate: an EDITED mesh compiles + validates (Blender + compiler) =="
+echo "== [8/15] edited-export compile gate: an EDITED mesh compiles + validates (Blender + compiler) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_edited_export_compiles.py"
 else
@@ -63,7 +63,7 @@ else
 fi
 
 echo
-echo "== [9/14] multi-export gate: selected stashed meshes -> one <Type>.<id>.xml each (Blender) =="
+echo "== [9/15] multi-export gate: selected stashed meshes -> one <Type>.<id>.xml each (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_export_selected.py"
 else
@@ -71,7 +71,7 @@ else
 fi
 
 echo
-echo "== [10/14] edited-skinned-mesh bone-id gate: edited skin keeps varied/correct bone ids (Blender) =="
+echo "== [10/15] edited-skinned-mesh bone-id gate: edited skin keeps varied/correct bone ids (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_edited_skinned_bones.py"
 else
@@ -79,7 +79,7 @@ else
 fi
 
 echo
-echo "== [11/14] edited-export coordinate-frame gate: edited sub-objects export bone-local, not model space (Blender) =="
+echo "== [11/15] edited-export coordinate-frame gate: edited sub-objects export bone-local, not model space (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_edited_rigid_bonelocal.py"
 else
@@ -87,7 +87,7 @@ else
 fi
 
 echo
-echo "== [12/14] edited-mesh UV-seam gate: an edited mesh's UV seam is preserved (not collapsed) on export (Blender) =="
+echo "== [12/15] edited-mesh UV-seam gate: an edited mesh's UV seam is preserved (not collapsed) on export (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_edited_uv_seam_preserved.py"
 else
@@ -95,7 +95,7 @@ else
 fi
 
 echo
-echo "== [13/14] edited-mesh bounding-volume gate: a GROWN edit recomputes model-space BoundingBox/Sphere (Blender) =="
+echo "== [13/15] edited-mesh bounding-volume gate: a GROWN edit recomputes model-space BoundingBox/Sphere (Blender) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_edited_bbox_recompute.py"
 else
@@ -103,9 +103,17 @@ else
 fi
 
 echo
-echo "== [14/14] feature-complete edit gate: one FEATURE-RICH edited mesh — every per-element property reproduced + compiles (Blender + compiler) =="
+echo "== [14/15] feature-complete edit gate: one FEATURE-RICH edited mesh — every per-element property reproduced + compiles (Blender + compiler) =="
 if command -v blender >/dev/null 2>&1; then
   blender --background --python "$HERE/test_edited_reconstruction_complete.py"
 else
   echo "SKIP: 'blender' not on PATH — install Blender 4.1+ to run the feature-complete edit gate."
+fi
+
+echo
+echo "== [15/15] skeleton no-op round-trip gate: W3DHierarchy readback faithful per-pivot (Blender) =="
+if command -v blender >/dev/null 2>&1; then
+  blender --background --python "$HERE/test_skeleton_roundtrip.py"
+else
+  echo "SKIP: 'blender' not on PATH — install Blender 4.1+ to run the skeleton round-trip gate."
 fi
