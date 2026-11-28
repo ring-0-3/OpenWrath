@@ -576,6 +576,20 @@ def _big_sig(big: Path) -> str:
 _STREAM_EXTS = ("manifest", "bin", "relo", "imp")
 
 
+def decompress_stream_buffers(bufs: dict) -> dict:
+    """Return each stream buffer RAW (RefPack-expanded if it is itself compressed).
+
+    Each of the four buffers is INDEPENDENTLY compressed-or-not inside the big: a stream can ship a RAW
+    `.manifest` beside a COMPRESSED `.bin` (e.g. the shellbuttons/saveload UI streams — finding 0041).
+    Gating decompression on any single buffer (the old inspect bug keyed it off the manifest) feeds the
+    decompiler still-compressed data, and its LinkedStreamReader slice overruns it with a cryptic ".NET
+    Offset and length were out of bounds" — the whole stream then produces no XML. Decompress each buffer on
+    its OWN signature. Single source for the per-buffer rule — reuses refpack.is_refpack (invariant 3)."""
+    sys.path.insert(0, str(LIB))
+    import refpack
+    return {ext: (refpack.decompress(b)[0] if refpack.is_refpack(b) else b) for ext, b in bufs.items()}
+
+
 def ensure_stream_cache(big: Path, stream: str, label: str,
                         no_cache: bool = False) -> tuple[Path, bool]:
     """Return (dir containing <stream>.{manifest,bin,relo,imp}, cache_hit).
@@ -2543,20 +2557,21 @@ def cmd_inspect(args) -> int:
     if not man.exists() or man.stat().st_size == 0:
         sys.exit(f"error: could not extract stream '{stream}' from {big.name}.")
     # Base/patch stream files are RefPack-compressed inside their bigs (overlay/mod streams are raw); the
-    # decompiler needs them raw. Decompress all four into a work dir via the shared codec (the step `verify`
-    # does) so inspect reaches base streams too — invariant 3, reuses refpack.is_refpack.
+    # decompiler needs them raw. Each of the four buffers is INDEPENDENTLY compressed-or-not: some UI/apt
+    # streams ship a RAW manifest beside a COMPRESSED .bin (e.g. shellbuttons/saveload — finding 0041).
+    # Gating decompression on the manifest alone fed the compiler a still-compressed .bin, so the
+    # LinkedStreamReader slice overran it with a cryptic ".NET Offset and length were out of bounds" and the
+    # WHOLE stream produced no XML. Decompress each buffer on its OWN signature (the per-buffer rule `verify`
+    # already uses) — invariant 3, reuses refpack.is_refpack.
     rawdir = None
     sys.path.insert(0, str(LIB))
     import refpack
-    if refpack.is_refpack(man.read_bytes()):
+    bufs = {ext: (cdir / f"{stream}.{ext}").read_bytes()
+            for ext in _STREAM_EXTS if (cdir / f"{stream}.{ext}").exists()}
+    if any(refpack.is_refpack(b) for b in bufs.values()):
         rawdir = Path(tempfile.mkdtemp(prefix="openwrath-inspect-raw-"))
-        for ext in _STREAM_EXTS:
-            src = cdir / f"{stream}.{ext}"
-            if not src.exists():
-                continue
-            data = src.read_bytes()
-            (rawdir / f"{stream}.{ext}").write_bytes(
-                refpack.decompress(data)[0] if refpack.is_refpack(data) else data)
+        for ext, b in decompress_stream_buffers(bufs).items():
+            (rawdir / f"{stream}.{ext}").write_bytes(b)
         man = rawdir / f"{stream}.manifest"
     dec = Path(tempfile.mkdtemp(prefix="openwrath-inspect-"))
     try:

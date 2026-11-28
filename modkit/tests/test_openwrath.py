@@ -472,6 +472,36 @@ def test_is_refpack_all_variants():
         assert not refpack.is_refpack(not_rp), f"false positive on {not_rp!r}"
 
 
+def test_decompress_stream_buffers_handles_mixed_compression():
+    """A stream's four buffers are INDEPENDENTLY compressed — a RAW .manifest can ship beside a COMPRESSED
+    .bin (the shellbuttons/saveload UI streams; finding 0041). decompress_stream_buffers must expand each
+    buffer on its OWN signature, never gate the whole set on one buffer (the old inspect bug keyed off the
+    manifest, so a raw manifest left the compressed .bin un-expanded -> LinkedStreamReader slice overran it
+    -> ".NET Offset and length were out of bounds" -> no XML for the whole stream)."""
+    man_raw = b"\x00\x01\x05\x00" + b"MANIFEST-raw-bytes"          # v5 linked header, NOT refpack
+    bin_payload = os.urandom(5000)                                 # the real (decompressed) instance bytes
+    relo_payload = b"\xff\xff\xff\xff"
+    imp_payload = b"\xff\xff\xff\xff"
+    bufs = {
+        "manifest": man_raw,                                      # raw
+        "bin": refpack_encode_literal(bin_payload),               # compressed
+        "relo": relo_payload,                                     # raw
+        "imp": refpack_encode_literal(imp_payload),               # compressed
+    }
+    sys.path.insert(0, str(ow.LIB))
+    import refpack
+    assert not refpack.is_refpack(bufs["manifest"]), "test setup: manifest must be raw"
+    assert refpack.is_refpack(bufs["bin"]), "test setup: bin must be compressed"
+    out = ow.decompress_stream_buffers(bufs)
+    # every buffer is raw afterwards, and the compressed ones expanded to their exact original bytes
+    assert out["manifest"] == man_raw                              # raw passthrough, untouched
+    assert out["relo"] == relo_payload
+    assert out["bin"] == bin_payload, "compressed .bin beside a raw manifest must still be expanded"
+    assert out["imp"] == imp_payload
+    for b in out.values():
+        assert not refpack.is_refpack(b), "output buffer still compressed"
+
+
 def test_extract_manifests():
     """extract-manifests: finding the base-stream member in a .big, RefPack-decompressing it, and
     placing it under base_manifests + updating the config. Uses a synthetic BIG4 + literal RefPack

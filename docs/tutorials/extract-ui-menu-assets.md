@@ -99,9 +99,10 @@ open('$UI/mainmenu__$id.dds','wb').write(base64.b64decode(m.group(1))) if m else
 done
 ```
 
-**Why "where it works":** this payload pass-through is byte-exact for every `Texture` record the decompiler can read
-— but a subset of UI streams currently error out before producing XML (see §6). The `SKIP` line above tells you
-exactly which records didn't come out; those are the §6 gap, not a mistake in your command.
+**Why "where it works":** this payload pass-through is byte-exact for every `Texture` record the decompiler reads. A
+subset of UI streams used to error out before producing XML — now fixed (see §6 / finding
+[0041](../findings/0041-ui-stream-decompile-offset-out-of-bounds-is-undecompressed-bin.md)). A `SKIP` line (on an
+older build) tells you exactly which records didn't come out; that's the §6 gap, not a mistake in your command.
 
 ---
 
@@ -146,7 +147,8 @@ yet parse.
 ## 5. Inventory — the main-menu + multiplayer-menu UI
 
 The two tables below are the menu/MP shell set (verified counts, this machine's 1.3 install). **`DDS ok` / `DDS fail`
-is how many `Texture` records decompiled to a byte-exact DDS vs. hit the §6 gap.** `apt-triplet`: `clean` = the
+is how many `Texture` records decompiled to a byte-exact DDS vs. hit the former §6 gap (now fixed — finding 0041).**
+`apt-triplet`: `clean` = the
 `.apt/.const/.dat` decode to clean `File=` bytes; `raw` = they fall back to a recoverable `<RawAsset>` blob; `err` =
 the stream's records error before emitting XML. All streams live in `Core/1.0/Apt.big` as `data\aptui\<stream>.bin`.
 
@@ -158,15 +160,15 @@ the stream's records error before emitting XML. All streams live in `Core/1.0/Ap
 | `mainmenudemo` | 3 | 3 | 0 | 71 | clean |
 | `mainmenuspectator` | 3 | 3 | 0 | 32 | clean |
 | `shellcontent` | 1 | 1 | 0 | 31 | clean |
-| `shellbuttons` | 1 | 0 | 1 | 14 | raw |
-| `menuframeandbg` | 0 | 0 | 0 | 0 | err |
+| `shellbuttons` | 1 | 1 | 0 | 14 | clean |
+| `menuframeandbg` | 0 | 0 | 0 | 0 | clean |
 | `menuexport` | 4 | 4 | 0 | 155 | clean |
 | `options` | 4 | 4 | 0 | 40 | clean |
 | `profilemanager` | 2 | 2 | 0 | 26 | clean |
 | `profilestats` | 3 | 3 | 0 | 23 | clean |
-| `saveload` | 2 | 0 | 2 | 17 | raw |
+| `saveload` | 2 | 2 | 0 | 17 | clean |
 | `rankadvancement` | 3 | 3 | 0 | 22 | clean |
-| **totals (12 streams)** | **36** | **33** | **3** | **538** | |
+| **totals (12 streams)** | **36** | **36** | **0** | **538** | |
 
 ### Multiplayer / online
 
@@ -174,23 +176,23 @@ the stream's records error before emitting XML. All streams live in `Core/1.0/Ap
 |---|---|---|---|---|---|
 | `mpgamesetup` | 2 | 2 | 0 | 99 | clean |
 | `mpgamesetup_playerslistmatrix` | 2 | 2 | 0 | 188 | clean |
-| `lanlobby` | 1 | 0 | 1 | 5 | raw |
-| `lanopenplay` | 1 | 0 | 1 | 3 | raw |
-| `skirmish` | 1 | 0 | 1 | 4 | raw |
-| `skirmishopenplay` | 1 | 0 | 1 | 2 | raw |
-| `onlineshell` | 2 | 0 | 2 | 12 | raw |
-| `onlinehome` | 2 | 0 | 2 | 10 | raw |
+| `lanlobby` | 1 | 1 | 0 | 5 | clean |
+| `lanopenplay` | 1 | 1 | 0 | 3 | clean |
+| `skirmish` | 1 | 1 | 0 | 4 | clean |
+| `skirmishopenplay` | 1 | 1 | 0 | 2 | clean |
+| `onlineshell` | 2 | 2 | 0 | 12 | clean |
+| `onlinehome` | 2 | 2 | 0 | 10 | clean |
 | `onlinelogin` | 3 | 3 | 0 | 22 | clean |
 | `onlineopenplay` | 1 | 1 | 0 | 23 | clean |
 | `onlinequickmatch` | 2 | 2 | 0 | 18 | clean |
-| `playervoting` | 0 | 0 | 0 | 13 | err |
-| `reputationvoting` | 2 | 0 | 2 | 11 | raw |
-| `gamecastrating` | 2 | 0 | 2 | 11 | raw |
-| `disconnectscreen` | 1 | 0 | 1 | 7 | raw |
-| `connections` | 1 | 0 | 1 | 16 | raw |
+| `playervoting` | 0 | 0 | 0 | 13 | clean |
+| `reputationvoting` | 2 | 2 | 0 | 11 | clean |
+| `gamecastrating` | 2 | 2 | 0 | 11 | clean |
+| `disconnectscreen` | 1 | 1 | 0 | 7 | clean |
+| `connections` | 1 | 1 | 0 | 16 | clean |
 | `messenger` | 1 | 1 | 0 | 84 | clean |
-| `messengerbutton` | 1 | 0 | 1 | 12 | raw |
-| **totals (18 streams)** | **26** | **11** | **15** | **540** | |
+| `messengerbutton` | 1 | 1 | 0 | 12 | clean |
+| **totals (18 streams)** | **26** | **26** | **0** | **540** | |
 
 > This is a curated **menu + MP** slice. The same recipe works on **all 155** `aptui` streams — e.g. the in-match HUD
 > (`tacticalhud*`), the campaign/metagame shells (`metagame*`, `missionselect`), loadscreens (`loadscreen*`). Run
@@ -202,20 +204,22 @@ the stream's records error before emitting XML. All streams live in `Core/1.0/Ap
 
 | category | tier | status |
 |---|---|---|
-| `Texture` records → DDS | **byte-exact** | **44 / 62** menu+MP textures (71%) decode to a byte-exact DDS. The other **18** hit a decompiler gap (below). |
-| `.apt` / `.const` / `.dat` | **raw-only** | Recoverable bytes for most streams (clean `File=` for ~half, `<RawAsset>` fallback for the rest). The **apt format itself is not decoded** by OpenWrath — pair with OpenSAGE / an apt tool. |
+| `Texture` records → DDS | **byte-exact** | **62 / 62** menu+MP textures (100%) decode to a byte-exact DDS. (Was 44/62 — the 18-stream gap was fixed; see below.) |
+| `.apt` / `.const` / `.dat` | **raw-only** | Clean `File=` bytes for every menu/MP stream now (the gap below also blocked the apt triplet). The **apt format itself is not decoded** by OpenWrath — pair with OpenSAGE / an apt tool. |
 | `AptGeometryData` (vector shapes) | **record-only** | Named + enumerated; not a standard image/model export. |
 | UI-definition records | **not modeled** | Any pure UI-definition data OpenWrath can name/raw but does not cleanly round-trip. |
 
-**The §6 gap (be honest about this one).** A subset of UI streams fail to decompile *per stream*, not per record:
-the decompiler reports `Offset and length were out of bounds` (textures) or a `datablob … past instance end` desync
-(apt), and those streams' textures produce **no XML**. The failure is correlated — a stream is either fully clean
-(clean apt + all textures byte-exact) or fully affected (`raw`/`err` apt + its textures error). Affected menu/MP
-streams: `shellbuttons`, `saveload`, `menuframeandbg`, `playervoting`, `lanlobby`, `lanopenplay`, `skirmish`,
+**The former §6 gap — FIXED (finding [0041](../findings/0041-ui-stream-decompile-offset-out-of-bounds-is-undecompressed-bin.md)).**
+Previously a subset of UI streams failed to decompile *per stream*: the decompiler reported `Offset and length were
+out of bounds` (textures) or a `datablob … past instance end` desync (apt), and those streams produced **no XML**.
+Root cause: those streams ship a **raw `.manifest` beside a RefPack-compressed `.bin`**, and the extractor only
+decompressed the siblings when the *manifest* was compressed — so the still-compressed `.bin` was fed to the
+decompiler and its slice overran. The fix decompresses **each** buffer on its own signature, and all 15 streams
+(`shellbuttons`, `saveload`, `menuframeandbg`, `playervoting`, `lanlobby`, `lanopenplay`, `skirmish`,
 `skirmishopenplay`, `onlineshell`, `onlinehome`, `reputationvoting`, `gamecastrating`, `disconnectscreen`,
-`connections`, `messengerbutton`. **For those streams the texture bytes are still inside the compiled `.bin`** (pull
-it raw with §4's `bigextract`), but OpenWrath cannot yet carve the individual DDS out of them. This is a known
-decompiler limitation, not a property of your install — do not treat a `SKIP` as "no asset there."
+`connections`, `messengerbutton`) now decode cleanly — their textures carve to **byte-exact DDS** and their apt
+triplets to clean `File=` bytes. If you are on an older build and still see a `SKIP`, the texture bytes are inside the
+compiled `.bin` — pull it raw with §4's `bigextract` — but do not treat a `SKIP` as "no asset there."
 
 **Authoring vs. extracting.** Everything above is *extraction* (reading EA's shipped bytes — byte-decidable). Making
 *new* menu textures is a separate, **stated-tier** job (EA's DXT compressor isn't bit-reproducible); see

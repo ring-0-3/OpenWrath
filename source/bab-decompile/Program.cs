@@ -255,6 +255,20 @@ namespace BinaryAssetBuilder.Decompiler.Cli
             {
                 if (!File.Exists(p)) { return Fail($"missing stream file {p}"); }
             }
+            // Each buffer must already be raw. A RefPack-compressed .bin/.relo/.imp (shipped that way inside
+            // the big) read as if raw makes the LinkedStreamReader slice overrun with a cryptic ".NET Offset
+            // and length were out of bounds" and the whole stream yields no XML (finding 0041). Detect it up
+            // front and name the real cause, mirroring Manifest.Load's RefPack refusal — the caller must
+            // decompress each buffer on its own signature (the CLI inspect/verify paths do). This is not a
+            // looser guard: it converts a mystery crash into the actionable truth, it never silences a desync.
+            foreach (string p in new[] { binPath, reloPath, impPath })
+            {
+                if (RefPack.IsRefPack(ReadHead(p, 2)))
+                {
+                    return Fail($"stream buffer '{Path.GetFileName(p)}' is RefPack-compressed (0xFB signature) — "
+                        + "decompress the .bin/.relo/.imp (and .manifest) before decompiling; see finding 0041.");
+                }
+            }
 
             Manifest m = Manifest.Load(manifestPath);
             TypeRegistry reg = TypeRegistry.Build();
@@ -378,5 +392,15 @@ namespace BinaryAssetBuilder.Decompiler.Cli
 
         // Presence-only flag (no value), e.g. --semantic-mesh.
         private static bool HasFlag(string[] args, string name) => Array.IndexOf(args, name) >= 0;
+
+        // Read the first `n` bytes of a file without loading the whole thing (the .bin can be tens of MB).
+        // Used only for the RefPack signature sniff; returns fewer bytes if the file is shorter.
+        private static byte[] ReadHead(string path, int n)
+        {
+            using FileStream fs = File.OpenRead(path);
+            var b = new byte[n];
+            int got = fs.Read(b, 0, n);
+            return got == n ? b : b[..got];
+        }
     }
 }
