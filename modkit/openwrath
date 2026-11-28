@@ -3444,15 +3444,41 @@ def _import_addon_dds(cfg: dict):
     return dds
 
 
-def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = False):
+class _TexSkip(Exception):
+    """A non-fatal texture-decode outcome (for the gallery's honest-coverage path). ``kind`` is a
+    stable bucket (``ondemand`` | ``nopayload`` | ``absent`` | ``invalid``); ``reason`` is the
+    human line. Only the ``strict=False`` callers see it — the strict path still ``sys.exit``s."""
+
+    def __init__(self, kind: str, reason: str):
+        super().__init__(reason)
+        self.kind = kind
+        self.reason = reason
+
+
+def _tex_fail(strict: bool, kind: str, msg: str):
+    """One decision point for a texture-decode failure: the strict (authoring) path exits with the
+    message; the non-strict (gallery) path raises a typed skip so a single bad record is reported,
+    not fatal. Keeps ONE decode body (invariant 3) feeding both callers."""
+    if strict:
+        sys.exit(msg)
+    raise _TexSkip(kind, msg)
+
+
+def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = False,
+                           *, strict: bool = True, work: Path | None = None):
     """Decode ONE shipped `Texture` record from the base stream; return (dds_bytes, DdsInfo).
 
     This is how we learn the format a drop-in override must MATCH (dims / FourCC / mip count),
     read from the user's own shipped data — never guessed. Reuses `_decompress_base_stream` +
-    the add-on's shared decode builder + `parse_texture` + `dds.probe` (invariant 3). Exits with
-    a clear message when the name is an `OnDemandTexture` / payloadless (those stream their
-    pixels — a different route than the record overlay) or simply absent. READ-only on the
-    install."""
+    the add-on's shared decode builder + `parse_texture` + `dds.probe` (invariant 3). READ-only
+    on the install.
+
+    ``strict`` (default True, the authoring path) exits with a clear message when the name is an
+    `OnDemandTexture` / payloadless (those stream their pixels — a different route than the record
+    overlay) or simply absent. ``strict=False`` (the gallery path) raises `_TexSkip(kind, reason)`
+    instead, so one unconvertible record is bucketed, not fatal. ``work`` lets a caller pass a
+    pre-decompressed stream dir (from `_decompress_base_stream`) so a whole-stream sweep decompresses
+    ONCE instead of per record; when omitted this owns + cleans its own temp dir as before."""
     import shutil, tempfile
     bcli, wx = _import_addon_cli(cfg)
     dds = _import_addon_dds(cfg)
@@ -3461,7 +3487,9 @@ def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = F
     rm = ";".join(str(Path(bm) / f"{n}.manifest")
                   for n in ("global_common_2", "static_common_2", "global_english_2"))
     sh = _default_stringhashes(cfg)
-    work = _decompress_base_stream(cfg, stream, no_cache)
+    own_work = work is None
+    if own_work:
+        work = _decompress_base_stream(cfg, stream, no_cache)
     outdir = Path(tempfile.mkdtemp(prefix="openwrath-texfmt-"))
     try:
         man = str(work / f"{stream}.manifest")
@@ -3472,24 +3500,30 @@ def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = F
         txml = outdir / f"Texture.{name}.xml"
         odxml = outdir / f"OnDemandTexture.{name}.xml"
         if odxml.exists() and not txml.exists():
-            sys.exit(f"error: '{name}' in '{stream}' is an OnDemandTexture (pixels streamed on "
+            return _tex_fail(strict, "ondemand",
+                     f"error: '{name}' in '{stream}' is an OnDemandTexture (pixels streamed on "
                      f"demand / as a loose file — no embedded payload to format-match). The "
                      f"record-overlay route targets embedded Texture records (findings 0024/0030).")
         if not txml.exists():
-            sys.stderr.write(_compiler_error(proc) + "\n")
-            sys.exit(f"error: no Texture record named '{name}' decoded from '{stream}' "
+            if strict:
+                sys.stderr.write(_compiler_error(proc) + "\n")
+            return _tex_fail(strict, "absent",
+                     f"error: no Texture record named '{name}' decoded from '{stream}' "
                      f"(rc={proc.returncode}). Try `openwrath find {name} --type Texture`, "
                      f"or pass --stream <stream>.")
         tex = wx.parse_texture(str(txml))
         if tex.is_ondemand or not tex.payload_b64:
-            sys.exit(f"error: Texture '{name}' carries no <Payload> (nothing to format-match).")
+            return _tex_fail(strict, "nopayload",
+                     f"error: Texture '{name}' carries no <Payload> (nothing to format-match).")
         data, info = dds.decode_and_probe(tex.payload_b64)
         if data is None or not info.valid:
-            sys.exit(f"error: shipped Texture '{name}' payload is not a valid DDS "
+            return _tex_fail(strict, "invalid",
+                     f"error: shipped Texture '{name}' payload is not a valid DDS "
                      f"({info.reason}) — cannot read its format.")
         return data, info
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if own_work:
+            shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(outdir, ignore_errors=True)
 
 
@@ -3854,6 +3888,476 @@ def cmd_texture_override(args) -> int:
     return 0
 
 
+# =========================================================================================
+# UI image gallery (convenience over the CLI) — browse a stream's image records as a labeled,
+# scrollable contact sheet so a UI restyle has the shipped art to work from. Extract + VIEW only
+# (not an editor): byte-exact DDS (the 0024 artifact) + a PNG *view* of it.
+#
+# DISCIPLINE: honest coverage (invariant 5 — every record found / produced / referenced / skipped,
+# no silent drop) + ONE pixel decoder (invariant 3). DDS -> PNG has two honest tiers:
+#   * UNCOMPRESSED (A8R8G8B8 — what the KW menu/UI art is) -> a pure-stdlib REWRAP (zlib + PNG
+#     chunks). This is a format rewrap of already-uncompressed pixels, NOT a pixel decoder, so it
+#     adds no DXT/BC algorithm and needs NO Blender and NO Pillow (works on a bare WSL install).
+#   * COMPRESSED (DXT/BC) -> delegated to headless Blender (`bpy.data.images.load` + the add-on's
+#     `_save_image_png`), the sanctioned pixel DECODER (dds.py's own rule). ONE Blender process for
+#     all DXT images (never per-image); skip-with-reason if Blender is absent. No forked DXT decoder.
+# The byte-exact asset is the DDS; the PNG is a lossy-for-view convenience.
+# =========================================================================================
+
+# The curated menu + multiplayer shell streams (the extract-ui-menu-assets.md §5 inventory). The
+# DEFAULT scope — fast, and the common menu-UI need. `--stream X` picks specific streams; `--all`
+# widens to every UI/apt stream. Not overfit: these are a documented default list, fully overridable.
+_UI_MENU_STREAMS = (
+    "mainmenu", "mainmenudemo", "mainmenuspectator", "shellcontent", "shellbuttons",
+    "menuframeandbg", "menuexport", "options", "profilemanager", "profilestats", "saveload",
+    "rankadvancement",
+    "mpgamesetup", "mpgamesetup_playerslistmatrix", "lanlobby", "lanopenplay", "skirmish",
+    "skirmishopenplay", "onlineshell", "onlinehome", "onlinelogin", "onlineopenplay",
+    "onlinequickmatch", "playervoting", "reputationvoting", "gamecastrating", "disconnectscreen",
+    "connections", "messenger", "messengerbutton",
+)
+
+_GALLERY_IMAGE_TYPES = ("Texture", "OnDemandTexture", "PackedTextureImage", "OnDemandTextureImage")
+
+
+# --- stdlib DDS -> PNG rewrap (NOT a decoder) + PNG framing ------------------------------
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    import struct, zlib
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def _png_encode(width: int, height: int, rgba: bytes) -> bytes:
+    """Frame tightly-packed 8-bit RGBA pixels as a PNG (color type 6). Pure stdlib (`zlib` + the
+    PNG chunk format) — this is the view-format writer, no image library needed."""
+    import struct, zlib
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    rowlen = width * 4
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)                                   # filter byte: None
+        raw += rgba[y * rowlen:(y + 1) * rowlen]
+    idat = zlib.compress(bytes(raw), 9)
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b""))
+
+
+def _dds_uncompressed_to_rgba(data: bytes) -> tuple[int, int, bytes]:
+    """REWRAP an uncompressed (DDPF_RGB) D3D9 DDS top mip into tightly-packed RGBA8. Mask-driven —
+    reads the header's R/G/B/A channel masks (offsets 92/96/100/104) and reorders accordingly, so
+    A8R8G8B8 / X8R8G8B8 / R8G8B8 all work without assuming a channel order. This is a FORMAT REWRAP
+    of already-uncompressed pixels (no decompression algorithm) — it does NOT fork a pixel decoder
+    (invariant 3). Compressed DDS is NOT handled here (the caller routes DXT to Blender). Raises
+    `_TexSkip('invalid', reason)` for a bit depth it can't rewrap."""
+    import struct
+    h = struct.unpack_from("<I", data, 12)[0]
+    w = struct.unpack_from("<I", data, 16)[0]
+    bitcount = struct.unpack_from("<I", data, 88)[0]
+    rmask, gmask, bmask, amask = struct.unpack_from("<4I", data, 92)
+    if bitcount not in (24, 32):
+        raise _TexSkip("invalid", f"uncompressed {bitcount}bpp rewrap not implemented "
+                       f"(stdlib rewrap handles 24/32bpp) — the .dds itself is byte-exact; open it directly")
+    bpp = bitcount // 8
+    need = 128 + w * h * bpp
+    if len(data) < need:
+        raise _TexSkip("invalid", f"truncated DDS pixels ({len(data)} bytes; need {need})")
+
+    def byte_index(mask: int):
+        if mask == 0:
+            return None
+        s = 0
+        while ((mask >> s) & 0xFF) == 0:                # find the byte-aligned 8-bit channel
+            s += 8
+        return s // 8
+
+    ri, gi, bi, ai = (byte_index(m) for m in (rmask, gmask, bmask, amask))
+    px = bytes(data[128:128 + w * h * bpp])
+    n = w * h
+    out = bytearray(n * 4)
+    out[0::4] = px[ri::bpp] if ri is not None else b"\x00" * n
+    out[1::4] = px[gi::bpp] if gi is not None else b"\x00" * n
+    out[2::4] = px[bi::bpp] if bi is not None else b"\x00" * n
+    out[3::4] = px[ai::bpp] if ai is not None else b"\xFF" * n
+    return w, h, bytes(out)
+
+
+def _thumb_dims(w: int, h: int, max_dim: int) -> tuple[int, int]:
+    if not w or not h or max(w, h) <= max_dim:
+        return w, h
+    scale = max_dim / max(w, h)
+    return max(1, round(w * scale)), max(1, round(h * scale))
+
+
+def _downscale_rgba(rgba: bytes, w: int, h: int, max_dim: int) -> tuple[int, int, bytes]:
+    """Nearest-neighbour downscale of RGBA8 to fit `max_dim` (pure stdlib — a lightweight thumbnail,
+    no image library). Returns the source unchanged when it already fits."""
+    tw, th = _thumb_dims(w, h, max_dim)
+    if (tw, th) == (w, h):
+        return w, h, rgba
+    sx = [min(w - 1, (x * w) // tw) for x in range(tw)]
+    out = bytearray(tw * th * 4)
+    o = 0
+    for y in range(th):
+        row = (min(h - 1, (y * h) // th)) * w * 4
+        for x in sx:
+            s = row + x * 4
+            out[o:o + 4] = rgba[s:s + 4]
+            o += 4
+    return tw, th, bytes(out)
+
+
+def _dds_uncompressed_png_pair(dds_bytes: bytes, max_thumb: int) -> tuple[bytes, bytes]:
+    """(full_png, thumb_png) for an uncompressed DDS, via the stdlib rewrap + downscale."""
+    w, h, rgba = _dds_uncompressed_to_rgba(dds_bytes)
+    full = _png_encode(w, h, rgba)
+    tw, th, trgba = _downscale_rgba(rgba, w, h, max_thumb)
+    return full, _png_encode(tw, th, trgba)
+
+
+# --- compressed tier: ONE headless-Blender batch (the sanctioned pixel decoder) ----------
+def _blender_png_batch(cfg: dict, jobs: list, report) -> set:
+    """Convert each compressed DDS to PNG (+ thumbnail) in ONE headless Blender process — never one
+    per image (invariant: batch the decoder). Blender is the sanctioned DDS pixel DECODER (dds.py's
+    stated rule; no forked DXT/BC decoder — invariant 3) and the add-on's `_save_image_png` writes
+    the PNG (reused, not re-implemented). `jobs` = [{dds, png, thumb, tw, th}]. Returns the set of
+    dds paths that produced a PNG; the caller reports the rest as skip-with-reason. If Blender is
+    absent returns an empty set (the whole batch is skipped-with-reason by the caller)."""
+    import shutil, subprocess, tempfile, json
+    blender = shutil.which("blender")
+    if not blender or not jobs:
+        return set()
+    (ow,) = _need(cfg, "openwrath")
+    jobs_file = Path(tempfile.mkdtemp(prefix="ow-gallery-blender-")) / "jobs.json"
+    jobs_file.write_text(json.dumps(jobs), encoding="utf-8")
+    script = (
+        "import bpy, sys, json\n"
+        f"sys.path.insert(0, {str(Path(ow) / 'blender')!r})\n"
+        "import openwrath_import as owi\n"
+        f"jobs = json.load(open({str(jobs_file)!r}))\n"
+        "for j in jobs:\n"
+        "    try:\n"
+        "        img = bpy.data.images.load(j['dds'], check_existing=False)\n"
+        "        owi._save_image_png(img, j['png'])\n"
+        "        tw, th = j['tw'], j['th']\n"
+        "        if tw and th and (tw, th) != tuple(img.size):\n"
+        "            c = img.copy(); c.scale(tw, th); owi._save_image_png(c, j['thumb'])\n"
+        "            bpy.data.images.remove(c)\n"
+        "        else:\n"
+        "            owi._save_image_png(img, j['thumb'])\n"
+        "        bpy.data.images.remove(img)\n"
+        "        print('OWPNG_OK ' + j['dds'])\n"
+        "    except Exception as e:\n"
+        "        print('OWPNG_FAIL %s :: %s' % (j['dds'], e))\n"
+    )
+    script_file = jobs_file.with_name("batch.py")
+    script_file.write_text(script, encoding="utf-8")
+    try:
+        proc = subprocess.run([blender, "--background", "--python", str(script_file)],
+                              capture_output=True, text=True)
+    except Exception as e:
+        report(f"  (Blender batch failed to launch: {e})")
+        return set()
+    finally:
+        shutil.rmtree(jobs_file.parent, ignore_errors=True)
+    ok = set()
+    for ln in (proc.stdout or "").splitlines():
+        if ln.startswith("OWPNG_OK "):
+            ok.add(ln[len("OWPNG_OK "):].strip())
+        elif ln.startswith("OWPNG_FAIL "):
+            report("  " + ln)
+    if not ok:
+        vlog(proc.stdout or "")
+        vlog(proc.stderr or "")
+    return ok
+
+
+# --- enumeration / classification (reuses the ONE find filter — invariant 3) -------------
+def _gallery_classify(idx: dict) -> dict:
+    """Bucket a stream index's image records by type, reusing `_find_hits` (THE find filter) so the
+    gallery's counts reconcile with `openwrath find --type <T>` by construction. Returns
+    {'textures', 'ondemand', 'subimages'} where `subimages` is [(hit, atlas_name|None)] — the
+    Packed/OnDemand TextureImage records are named sub-rectangles of an atlas `Texture`; the atlas
+    is resolved from the manifest's outgoing refs (no decode needed). No record is dropped."""
+    textures = _find_hits(idx, "", "Texture")
+    ondemand = _find_hits(idx, "", "OnDemandTexture")
+    subimages = []
+    for t in ("PackedTextureImage", "OnDemandTextureImage"):
+        for e in _find_hits(idx, "", t):
+            atlas = None
+            for (_rt, ri) in e.get("refs", []):
+                ref = idx["by_iid"].get(ri)
+                if ref and ref.get("type") in ("Texture", "OnDemandTexture"):
+                    atlas = ref["inst"]
+                    break
+            subimages.append((e, atlas))
+    return {"textures": textures, "ondemand": ondemand, "subimages": subimages}
+
+
+def _all_ui_streams(cfg: dict) -> list:
+    """Every UI/apt stream name on the install (the aptui set), derived from `_live_streams` — i.e.
+    all streams that are NOT gameplay/content (common/english/_mod/worldbuilder/metagame), the same
+    split `cmd_streams` uses. `--all` scope."""
+    info = _live_streams(cfg)
+    out = []
+    for s in sorted(info["stream_providers"]):
+        if "common" in s or "english" in s or s.endswith("_mod") or s in ("worldbuilder", "metagame"):
+            continue
+        out.append(s)
+    return out
+
+
+def _gallery_index_html(outdir: Path, streams: list, entries: list, subimages: list,
+                        references: list, skips: list, counts: dict) -> str:
+    """Build the browsable contact-sheet HTML from the already-produced data (pure string builder —
+    testable without any game data). `entries` are the produced textures (each a dict with name/type/
+    stream/dims/fourcc + png_rel/thumb_rel/dds_rel/status); `subimages`/`references`/`skips` are the
+    honest-coverage sections so nothing is silently absent."""
+    import html
+
+    def esc(s):
+        return html.escape(str(s))
+
+    tiles = []
+    for e in entries:
+        fmt = e["fourcc"] or (f"{e['bitcount']}bpp" if e["uncompressed"] else "?")
+        png = e.get("png_rel")
+        thumb = e.get("thumb_rel") or png
+        if png:
+            img = f'<a href="{esc(png)}"><img loading="lazy" src="{esc(thumb)}" alt="{esc(e["name"])}"></a>'
+            viewlink = f'<a href="{esc(png)}">PNG</a> · '
+        else:
+            img = ('<div class="noimg">DDS only<br><span>(compressed — needs Blender '
+                   'for a PNG preview)</span></div>')
+            viewlink = ""
+        tiles.append(
+            f'<figure class="tile">{img}'
+            f'<figcaption><b>{esc(e["name"])}</b>'
+            f'<span class="meta">{esc(e["type"])} · {esc(e["stream"])} · '
+            f'{e["width"]}×{e["height"]} · {esc(fmt)}</span>'
+            f'<span class="links">{viewlink}<a href="{esc(e["dds_rel"])}">DDS</a></span>'
+            f'</figcaption></figure>')
+
+    def rows(items, cols):
+        return "\n".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>" for r in items)
+
+    sub_rows = rows([(e["inst"], e["type"], idx_stream, atlas or "(unresolved)")
+                     for (e, atlas, idx_stream) in subimages],
+                    4) if subimages else '<tr><td colspan="4">(none)</td></tr>'
+    ref_rows = rows([(name, stream, "streamed / loose — no embedded payload")
+                     for (name, stream) in references],
+                    3) if references else '<tr><td colspan="3">(none)</td></tr>'
+    skip_rows = rows([(name, stream, reason) for (name, stream, reason) in skips],
+                     3) if skips else '<tr><td colspan="3">(none)</td></tr>'
+
+    c = counts
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenWrath UI image gallery</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ font: 15px/1.5 system-ui, sans-serif; margin: 0; padding: 1.5rem;
+         background: Canvas; color: CanvasText; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 .3rem; }}
+  .sub {{ opacity: .75; margin: 0 0 1rem; }}
+  .coverage {{ display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; padding: .7rem 1rem;
+              border: 1px solid GrayText; border-radius: 8px; margin-bottom: 1.4rem; }}
+  .coverage b {{ font-size: 1.2rem; }}
+  .grid {{ display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }}
+  .tile {{ margin: 0; border: 1px solid GrayText; border-radius: 8px; overflow: hidden;
+          display: flex; flex-direction: column; }}
+  .tile img {{ width: 100%; height: 180px; object-fit: contain; background:
+          repeating-conic-gradient(#8884 0% 25%, transparent 0% 50%) 50% / 20px 20px; display: block; }}
+  .noimg {{ height: 180px; display: flex; flex-direction: column; align-items: center;
+          justify-content: center; text-align: center; opacity: .7; }}
+  .noimg span {{ font-size: .8rem; }}
+  figcaption {{ padding: .5rem .6rem; display: flex; flex-direction: column; gap: .2rem;
+          font-size: .85rem; }}
+  .meta {{ opacity: .7; font-size: .78rem; }}
+  .links {{ font-size: .8rem; }}
+  details {{ margin: 1.6rem 0; }}
+  summary {{ cursor: pointer; font-weight: 600; font-size: 1.05rem; }}
+  table {{ border-collapse: collapse; margin-top: .6rem; width: 100%; }}
+  td, th {{ border: 1px solid GrayText; padding: .3rem .5rem; text-align: left; font-size: .85rem; }}
+  code {{ background: #8882; padding: .05rem .3rem; border-radius: 4px; }}
+</style></head><body>
+<h1>OpenWrath — KW UI image gallery</h1>
+<p class="sub">Browse-and-extract contact sheet of the shipped UI image records. The faithful asset
+is the <b>byte-exact DDS</b> (finding 0024); each PNG is a lossy-for-view convenience. Streams
+scanned: {esc(", ".join(streams))}.</p>
+<div class="coverage">
+  <span><b>{c['found']}</b><br>image records found</span>
+  <span><b>{c['png']}</b><br>PNG previews produced</span>
+  <span><b>{c['dds_only']}</b><br>DDS only (no PNG)</span>
+  <span><b>{c['subimages']}</b><br>atlas sub-images</span>
+  <span><b>{c['references']}</b><br>streamed/loose references</span>
+  <span><b>{c['skipped']}</b><br>skipped (with reason)</span>
+</div>
+<div class="grid">
+{chr(10).join(tiles) if tiles else '<p>(no Texture records produced a preview)</p>'}
+</div>
+<details open><summary>Atlas sub-images ({c['subimages']}) — named crops of an atlas Texture (v2: per-crop extract)</summary>
+<p class="sub">These <code>PackedTextureImage</code>/<code>OnDemandTextureImage</code> records are named
+sub-rectangles of an atlas <code>Texture</code> (extracted above). The atlas is resolved from the
+manifest; the per-crop rectangle + cropping is a v2 stretch.</p>
+<table><tr><th>sub-image</th><th>type</th><th>stream</th><th>atlas Texture</th></tr>
+{sub_rows}</table></details>
+<details><summary>Streamed / loose references ({c['references']}) — OnDemandTexture (no embedded payload)</summary>
+<p class="sub">An <code>OnDemandTexture</code> carries no payload — its pixels stream on demand / live
+as a loose file. Listed so nothing is silently absent; the loose <code>&lt;name&gt;.dds</code> lives
+in the install's texture bigs.</p>
+<table><tr><th>name</th><th>stream</th><th>note</th></tr>
+{ref_rows}</table></details>
+<details><summary>Skipped — with reason ({c['skipped']})</summary>
+<p class="sub">No silent drops (invariant 5). Each record a PNG could not be produced for, and why.</p>
+<table><tr><th>name</th><th>stream</th><th>reason</th></tr>
+{skip_rows}</table></details>
+</body></html>
+"""
+
+
+def cmd_ui_gallery(args) -> int:
+    """Extract a stream set's UI image records to byte-exact DDS + PNG previews and emit a labeled,
+    scrollable `index.html` contact sheet — so a UI restyle has the shipped art to work from.
+    Extract + VIEW only (not an editor). Honest coverage: found / produced / referenced / skipped
+    (no silent drop). DDS->PNG is two-tier (stdlib rewrap for uncompressed; headless Blender for
+    DXT, skipped-with-reason if absent). LOCAL-ONLY output (EA's bytes — gitignored, never shipped)."""
+    import shutil
+    cfg = read_config()
+    _need(cfg, "openwrath", "base_manifests", "schema", "game_install")
+
+    # Resolve the stream scope.
+    available = set(_live_streams(cfg)["stream_providers"])
+    if args.stream:
+        requested = list(dict.fromkeys(args.stream))
+        scope_label = "requested"
+    elif args.all:
+        requested = _all_ui_streams(cfg)
+        scope_label = "all UI/apt"
+    else:
+        requested = list(_UI_MENU_STREAMS)
+        scope_label = "menu + multiplayer (default)"
+    streams = [s for s in requested if s in available]
+    missing = [s for s in requested if s not in available]
+    for s in missing:
+        print(f"  (skip stream '{s}': not present on this install)")
+    if not streams:
+        sys.exit("error: no requested stream is present on this install. "
+                 "Run `openwrath streams --all` to see available UI/apt streams.")
+
+    out = Path(args.out).resolve() if args.out else (_blender_local_dir(cfg) / "ui-gallery")
+    out.mkdir(parents=True, exist_ok=True)
+    max_thumb = args.max_thumb
+
+    print(f"UI image gallery — scope: {scope_label}; {len(streams)} stream(s) -> {out}")
+    entries, subimages, references, skips = [], [], [], []
+    dxt_jobs = []                                   # {entry, dds, png, thumb, tw, th} for the Blender batch
+    blender_present = shutil.which("blender") is not None
+
+    for stream in streams:
+        try:
+            idx = load_stream_index(cfg, None, stream)
+        except SystemExit as e:                     # a provider-less stream: report, don't abort
+            print(f"  (skip stream '{stream}': {e})")
+            continue
+        buckets = _gallery_classify(idx)
+        n_tex, n_sub, n_od = (len(buckets["textures"]), len(buckets["subimages"]),
+                              len(buckets["ondemand"]))
+        print(f"  [{stream}] {n_tex} Texture, {n_sub} sub-image, {n_od} OnDemandTexture")
+        for e, atlas in buckets["subimages"]:
+            subimages.append((e, atlas, stream))
+        for e in buckets["ondemand"]:
+            references.append((e["inst"], stream))
+        if not buckets["textures"]:
+            continue
+        work = _decompress_base_stream(cfg, stream, args.no_cache)   # decompress ONCE per stream
+        try:
+            for hit in buckets["textures"]:
+                name = hit["inst"]
+                try:
+                    dds_bytes, info = _decode_texture_record(cfg, name, stream, strict=False, work=work)
+                except _TexSkip as sk:
+                    if sk.kind == "ondemand":
+                        references.append((name, stream))
+                    else:
+                        skips.append((name, stream, sk.reason.replace("error: ", "")))
+                    continue
+                base = f"{stream}__{name}"
+                dds_path = out / f"{base}.dds"
+                dds_path.write_bytes(dds_bytes)       # byte-exact artifact (the faithful asset)
+                entry = {"name": name, "type": "Texture", "stream": stream,
+                         "width": info.width, "height": info.height, "fourcc": info.fourcc,
+                         "uncompressed": info.uncompressed, "bitcount": info.bit_count,
+                         "dds_rel": dds_path.name, "png_rel": None, "thumb_rel": None,
+                         "status": "dds-only"}
+                if info.uncompressed:
+                    try:
+                        full, thumb = _dds_uncompressed_png_pair(dds_bytes, max_thumb)
+                    except _TexSkip as sk:
+                        skips.append((name, stream, sk.reason.replace("error: ", "")))
+                        entries.append(entry)
+                        continue
+                    (out / f"{base}.png").write_bytes(full)
+                    (out / f"{base}.thumb.png").write_bytes(thumb)
+                    entry.update(png_rel=f"{base}.png", thumb_rel=f"{base}.thumb.png", status="png")
+                else:                                  # compressed -> Blender batch (or skip-with-reason)
+                    tw, th = _thumb_dims(info.width, info.height, max_thumb)
+                    dxt_jobs.append({"entry": entry, "dds": str(dds_path),
+                                     "png": str(out / f"{base}.png"),
+                                     "thumb": str(out / f"{base}.thumb.png"),
+                                     "tw": tw, "th": th, "base": base})
+                entries.append(entry)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    # One Blender batch for every compressed DDS (never per image). Skip-with-reason if absent.
+    if dxt_jobs:
+        if blender_present:
+            print(f"  converting {len(dxt_jobs)} compressed (DXT/BC) texture(s) via one Blender batch ...")
+            ok = _blender_png_batch(cfg, [{k: j[k] for k in ("dds", "png", "thumb", "tw", "th")}
+                                          for j in dxt_jobs], print)
+        else:
+            ok = set()
+            print(f"  Blender not on PATH — {len(dxt_jobs)} compressed texture(s) kept as DDS only "
+                  f"(install Blender for PNG previews of DXT/BC art).")
+        for j in dxt_jobs:
+            e = j["entry"]
+            if j["dds"] in ok:
+                e.update(png_rel=f"{j['base']}.png", thumb_rel=f"{j['base']}.thumb.png", status="png")
+            else:
+                reason = ("compressed DXT/BC — no PNG (Blender not on PATH; the DDS is byte-exact)"
+                          if not blender_present
+                          else f"compressed DXT/BC — Blender could not convert (fourcc {e['fourcc']})")
+                skips.append((e["name"], e["stream"], reason))
+
+    counts = {
+        "found": len(entries) + len(references) + len(subimages),
+        "png": sum(1 for e in entries if e["status"] == "png"),
+        "dds_only": sum(1 for e in entries if e["status"] != "png"),
+        "subimages": len(subimages),
+        "references": len(references),
+        "skipped": len(skips),
+    }
+    index = out / "index.html"
+    index.write_text(_gallery_index_html(out, streams, entries, subimages, references, skips, counts),
+                     encoding="utf-8")
+
+    print("\n— honest coverage —")
+    print(f"  image records found : {counts['found']}  "
+          f"(Texture {len(entries)}, sub-image {counts['subimages']}, "
+          f"OnDemandTexture refs {len(references)})")
+    print(f"  PNG previews produced: {counts['png']}")
+    print(f"  DDS only (no PNG)    : {counts['dds_only']}")
+    print(f"  listed as reference  : {counts['references']}")
+    print(f"  skipped (with reason): {counts['skipped']}")
+    for name, stream, reason in skips:
+        print(f"    - {stream}:{name} — {reason}")
+    print(f"\n✓ gallery: {index}")
+    print("  open it in a browser. The DDS files are the byte-exact assets; the PNGs are views.")
+    print("  LOCAL-ONLY: this is EA's art (gitignored) — share the tool + the guide, never the output.")
+    return 0
+
+
 # --- mod activate / deactivate: the master-SkuDef add-config swap (0030 did this by hand) ----
 def _master_skudef(cfg: dict) -> Path:
     sk = cfg.get("install_skudef")
@@ -4141,6 +4645,21 @@ def main() -> int:
     ten.add_argument("--no-cache", dest="no_cache", action="store_true",
                      help="bypass the extracted-stream cache (always re-extract)")
     ten.set_defaults(func=cmd_texture_encode)
+
+    # ui-gallery: browse a stream set's UI image records as a labeled HTML contact sheet (extract+view)
+    uig = sub.add_parser("ui-gallery", parents=[common],
+                         help="extract UI image records (Texture/atlas) to DDS + PNG and emit a "
+                              "browsable index.html contact sheet (default scope: menu + MP streams)")
+    uig.add_argument("--stream", action="append", default=[],
+                     help="a specific UI stream to scan, e.g. mainmenu (repeatable; overrides the default set)")
+    uig.add_argument("--all", action="store_true",
+                     help="widen to EVERY UI/apt stream (slow) instead of the menu + MP default set")
+    uig.add_argument("--out", help="output dir (default: the gitignored local gallery dir)")
+    uig.add_argument("--max-thumb", dest="max_thumb", type=int, default=256,
+                     help="thumbnail max dimension in px (default 256)")
+    uig.add_argument("--no-cache", dest="no_cache", action="store_true",
+                     help="bypass the extracted-stream cache (always re-extract)")
+    uig.set_defaults(func=cmd_ui_gallery)
 
     ver = sub.add_parser("verify", parents=[common],
                          help="byte-exact check of an asset against the GAME'S OWN shipped bytes")

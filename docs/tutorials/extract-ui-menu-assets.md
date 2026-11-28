@@ -106,6 +106,49 @@ older build) tells you exactly which records didn't come out; that's the §6 gap
 
 ---
 
+## ⚡ The one-command way — browse everything as a gallery (`openwrath ui-gallery`)
+
+The loops in §2–§3 are the raw mechanism. If you just want to **see the art to redesign it** (e.g. restyling a
+community client to match C&C), one command does the whole stream set at once — enumerate → byte-exact DDS → PNG +
+thumbnails → a labeled, scrollable **`index.html` contact sheet**:
+
+```sh
+openwrath ui-gallery                       # default scope: the menu + multiplayer shell streams (§5)
+openwrath ui-gallery --stream mainmenu     # one (or several) specific streams; repeatable
+openwrath ui-gallery --all                 # EVERY UI/apt stream (all 168 — slow)
+```
+
+It prints an **honest coverage report** — records *found* / PNGs *produced* / listed-as-*reference* /
+*skipped-with-reason* (no silent drops) — and writes everything to a **gitignored local dir** (`blender/tests/
+fixtures/local/ui-gallery/`, or pass `--out <dir>`). Open the `index.html` in any browser; each tile is labeled
+**name · type · stream · W×H · format** and links the full PNG and the source DDS.
+
+**Two honest DDS→PNG tiers (invariant 3 — one pixel decoder):**
+- **Uncompressed ARGB8888** — what the KW **menu/UI** art is (§3) — is converted by a **pure-stdlib rewrap** (a
+  format repack of already-uncompressed pixels, *not* a decoder). This needs **no Blender and no Pillow** — it works
+  on a bare WSL install. This covers the menu/UI need with zero extra dependencies.
+- **Compressed (DXT/BC)** textures are handed to **headless Blender** (the sanctioned DDS pixel decoder;
+  `bpy.data.images.load`), one batch for all of them. If `blender` isn't on `PATH`, those are kept as **DDS only** and
+  **listed with a reason** (never dropped) — open the `.dds` directly, or install Blender for the PNG preview.
+
+**What the gallery is (and isn't):**
+- The **DDS files are the byte-exact asset** (findings [0022](../findings/0022-packedtextureimage-ondemandtextureimage-byte-exact.md)/[0024](../findings/0024-texture-ondemandtexture-byte-exact-shipped-payload-passthrough.md)); each PNG is a **lossy-for-view** convenience. The gallery never re-encodes the asset.
+- `OnDemandTexture` records carry **no payload** (their pixels stream / live as a loose file) — they're **listed as
+  references**, not failures.
+- `PackedTextureImage` / `OnDemandTextureImage` are **named sub-rectangles of an atlas `Texture`** — the atlas is
+  extracted above and each sub-image is **catalogued (name → atlas)**; per-crop extraction is a planned v2.
+- The 18-stream decode gap is **fixed** (finding [0041](../findings/0041-ui-stream-decompile-offset-out-of-bounds-is-undecompressed-bin.md)) — all 62/62 menu+MP textures convert.
+- This is **extract + view only** — edit the PNGs in your own image editor. (Patching *new* textures back into KW is a
+  separate, stated-tier capability — see the texture-edit tutorial.)
+
+**Count-reconciliation (verify, don't trust):** the gallery's `Texture` count for a stream equals
+`openwrath find "" --stream <stream> --type Texture` — same enumerator, so no record vanishes.
+
+The sections below (§4 raw apt, §5 inventory) remain the way to pull the `.apt` layout and to see the per-stream
+counts; the gallery is just the fast path to the **images**.
+
+---
+
 ## 4. (B) Extract the `.apt` / `.const` / `.dat` menu layout → raw bytes
 
 The apt triplet lives in the `AptAptData` / `AptConstData` / `AptDatData` records as a base64 `File="…"` blob. Decode

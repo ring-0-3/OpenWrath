@@ -857,6 +857,100 @@ def test_texture_override_xml_payload_roundtrips():
     assert _b64.b64decode(b64) == data
 
 
+def test_gallery_dds_png_rewrap_roundtrips_no_deps():
+    """The uncompressed DDS->PNG tier is a pure-stdlib REWRAP (no Blender, no Pillow) — the common
+    menu-UI need (menu/UI art is A8R8G8B8) must work on bare WSL. A synth uncompressed DDS must
+    rewrap to a valid PNG whose pixels round-trip (mask-driven channel order), with a smaller
+    thumbnail. No game data, no image library."""
+    import struct, zlib
+    dds = ow._synth_solid_dds("", 8, 4, 1, (255, 0, 255))      # A8R8G8B8 solid magenta
+    w, h, rgba = ow._dds_uncompressed_to_rgba(dds)
+    assert (w, h) == (8, 4)
+    assert list(rgba[:4]) == [255, 0, 255, 255]                # R,G,B,A — channel order from masks
+    full, thumb = ow._dds_uncompressed_png_pair(dds, 256)
+    assert full[:8] == b"\x89PNG\r\n\x1a\n"
+    pw, ph, bd, ct = struct.unpack_from(">IIBB", full, 16)     # IHDR: width,height,bitdepth,colortype
+    assert (pw, ph, bd, ct) == (8, 4, 8, 6)                    # 8-bit RGBA
+    # Decode the IDAT and confirm the first pixel survived the round-trip.
+    off, idat = 8, b""
+    while off < len(full):
+        ln = struct.unpack_from(">I", full, off)[0]
+        if full[off + 4:off + 8] == b"IDAT":
+            idat = full[off + 8:off + 8 + ln]
+        off += 12 + ln
+    raw = zlib.decompress(idat)
+    assert raw[0] == 0 and list(raw[1:5]) == [255, 0, 255, 255]
+    # A big image gets a genuinely smaller thumbnail (not just CSS-scaled).
+    big = ow._synth_solid_dds("", 512, 512, 1, (10, 20, 30))
+    _f, tn = ow._dds_uncompressed_png_pair(big, 64)
+    tw, th = struct.unpack_from(">II", tn, 16)
+    assert max(tw, th) == 64
+
+
+def test_gallery_rewrap_rejects_compressed_and_is_not_a_decoder():
+    """The stdlib rewrap handles ONLY uncompressed pixels — a compressed (DXT) DDS must be REFUSED
+    with a reason (it routes to Blender), proving no DXT/BC decoder was forked into the CLI
+    (invariant 3)."""
+    dxt = ow._synth_solid_dds("DXT1", 8, 8, 1, (255, 0, 255))
+    try:
+        ow._dds_uncompressed_to_rgba(dxt)
+        assert False, "expected a skip for a compressed DDS"
+    except ow._TexSkip as sk:
+        assert sk.kind == "invalid"
+
+
+def test_gallery_classify_buckets_and_count_reconciliation():
+    """Enumerate->bucket must reconcile with `openwrath find --type <T>` (same `_find_hits` filter,
+    invariant 3): the Texture bucket == the Texture-typed entries; an OnDemandTexture is bucketed as
+    a reference (not a texture, not a failure); a sub-image resolves its atlas from the manifest
+    refs. No record is dropped."""
+    entries = [
+        {"inst": "TexA", "type": "Texture", "name": "Texture:TexA", "iid": 1, "refs": []},
+        {"inst": "TexB", "type": "Texture", "name": "Texture:TexB", "iid": 2, "refs": []},
+        {"inst": "OdC", "type": "OnDemandTexture", "name": "OnDemandTexture:OdC", "iid": 3, "refs": []},
+        {"inst": "SubD", "type": "PackedTextureImage", "name": "PackedTextureImage:SubD",
+         "iid": 4, "refs": [(0, 1)]},                          # -> atlas TexA (iid 1)
+        {"inst": "Other", "type": "GameObject", "name": "GameObject:Other", "iid": 5, "refs": []},
+    ]
+    idx = {"entries": entries, "by_iid": {e["iid"]: e for e in entries}}
+    b = ow._gallery_classify(idx)
+    assert [e["inst"] for e in b["textures"]] == ["TexA", "TexB"]
+    assert len(b["textures"]) == len(ow._find_hits(idx, "", "Texture"))     # reconciles with `find`
+    assert [e["inst"] for e in b["ondemand"]] == ["OdC"]                    # reference, not failure
+    assert b["subimages"][0][0]["inst"] == "SubD" and b["subimages"][0][1] == "TexA"
+
+
+def test_gallery_index_html_has_every_section_no_silent_drop():
+    """The contact sheet must surface EVERY bucket (produced / sub-image / reference / skipped) with
+    honest counts — invariant 5: no record silently absent."""
+    entries = [
+        {"name": "TexA", "type": "Texture", "stream": "mainmenu", "width": 64, "height": 64,
+         "fourcc": "", "uncompressed": True, "bitcount": 32,
+         "dds_rel": "mainmenu__TexA.dds", "png_rel": "mainmenu__TexA.png",
+         "thumb_rel": "mainmenu__TexA.thumb.png", "status": "png"},
+        {"name": "TexZ", "type": "Texture", "stream": "mainmenu", "width": 32, "height": 32,
+         "fourcc": "DXT1", "uncompressed": False, "bitcount": 0,
+         "dds_rel": "mainmenu__TexZ.dds", "png_rel": None, "thumb_rel": None, "status": "dds-only"},
+    ]
+    subimages = [({"inst": "SubD", "type": "PackedTextureImage"}, "TexA", "mainmenu")]
+    references = [("OdC", "mainmenu")]
+    skips = [("TexZ", "mainmenu", "compressed DXT/BC — Blender not on PATH")]
+    counts = {"found": 4, "png": 1, "dds_only": 1, "subimages": 1, "references": 1, "skipped": 1}
+    html = ow._gallery_index_html(Path("/x"), ["mainmenu"], entries, subimages, references, skips, counts)
+    assert html.startswith("<!doctype html>")
+    for token in ("TexA", "mainmenu__TexA.png", "mainmenu__TexA.dds",   # produced tile + links
+                  "SubD", "TexA",                                       # atlas sub-image + its atlas
+                  "OdC", "streamed",                                    # reference
+                  "TexZ", "Blender not on PATH"):                       # skipped-with-reason
+        assert token in html, f"missing from gallery HTML: {token!r}"
+
+
+def test_gallery_blender_batch_skips_when_absent_or_empty():
+    """The compressed tier is skip-if-absent: with no jobs (or no Blender) the batch is a no-op that
+    returns the empty produced-set — the caller keeps those as DDS-only, never fails."""
+    assert ow._blender_png_batch({"openwrath": "/x"}, [], print) == set()
+
+
 def test_ensure_texture_project_scaffolds_toml_and_gitignore():
     """A new project is scaffolded with a static_mod mod.toml and a .gitignore that keeps the
     user's edited DDS / overlay local (boundary: zero-EA, no edited pixels in git)."""
