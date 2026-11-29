@@ -303,5 +303,45 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
   `steamuser` account. OpenWrath picks the right form from your `mods_dir`; a `steamuser` line means `mods_dir` wasn't
   the real `/mnt/...` Mods dir when you activated. Full authoring flow: [Author a mod on Windows (via WSL)](author-a-mod-on-wsl.md).
 
+---
+
+## Appendix — every `openwrath show` field, and how to make it green
+
+`openwrath show` lists **11** fields. For *extraction* you only need the four from §6; the rest are for *mod
+authoring*. Here's every field and exactly how to turn it `ok` on WSL. **One field (`prefix`) is Linux-Proton-only and
+stays blank on a native-Windows install by design** — so a fully-set WSL box is **10/11 green**, and that's correct.
+
+| Field | Kind | Needed for | How to make it `ok` on WSL (native Windows) |
+|---|---|---|---|
+| `steam_root` | auto | context | Auto-detected for a Steam install (`/mnt/c/Program Files (x86)/Steam`). EA App / disc install: may stay blank — not required. |
+| `game_install` | auto | **extraction + authoring** | `openwrath init` detects it; otherwise set the `/mnt/c/...` folder that holds `CNC3EP1.exe`. |
+| `prefix` | auto | — | **Leave blank — not applicable.** It's the Linux Steam/Proton Wine prefix; a native-Windows game has none. Blank here is *correct*, not a failure. |
+| `mods_dir` | auto | **authoring** (installing mods) | Create the folder, then re-run `openwrath detect`: `mkdir -p "/mnt/c/Users/<WindowsUser>/Documents/Command & Conquer 3 Kane's Wrath/Mods"` (or your **OneDrive** Documents). `detect` now prints the exact path to create when it's missing. |
+| `install_skudef` | auto | context | Auto-detected with the install (e.g. `CNC3EP1_english_1.3.SkuDef`). |
+| `openwrath` | auto | **everything** | Auto — the repo you cloned; green once `init`/`detect` runs from it. |
+| `projects_dir` | managed | **authoring** | Has a default but shows `MISSING-ON-DISK` until the dir exists. Create the path `show` lists (on WSL that's `~/OpenWrath/projects`): `mkdir -p ~/OpenWrath/projects`. |
+| `sdk` | byo | **compiling** | `openwrath fetch-sdk --with-xml` — fetches EA's `Kanes Wrath/Xml/` and sets `sdk`. |
+| `base_manifests` | byo | **extraction + authoring** | `openwrath extract-manifests`. |
+| `schema` | byo | **extraction + authoring** | `openwrath fetch-sdk`. |
+| `stringhashes` | byo | authoring (id recovery) | `openwrath gen-stringhashes` (needs `sdk` + `base_manifests` first). |
+
+**The fully-green WSL sequence** (everything except `prefix`, for full mod authoring). Replace `<WindowsUser>` with
+your Windows account name (use the OneDrive Documents path instead if your Documents is redirected there):
+```bash
+openwrath init                  # steam_root, game_install, install_skudef, openwrath (+ mods_dir if it already exists)
+openwrath fetch-sdk --with-xml  # schema + sdk
+openwrath extract-manifests     # base_manifests
+openwrath gen-stringhashes      # stringhashes
+mkdir -p "/mnt/c/Users/<WindowsUser>/Documents/Command & Conquer 3 Kane's Wrath/Mods"   # mods_dir
+mkdir -p ~/OpenWrath/projects   # projects_dir
+openwrath detect                # re-detect mods_dir now that the folder exists
+openwrath show                  # all ok EXCEPT prefix (blank = correct on native Windows)
+```
+
+**Bottom line:** on a native-Windows (WSL) setup, **10 of 11 fields go green**; `prefix` is intentionally blank. For
+extraction alone you only need `game_install`, `openwrath`, `schema`, `base_manifests`.
+
+---
+
 > **Reminder:** everything the gallery writes is **EA's bytes** — git-ignored and local-only by design. Share the
 > guide and the tool, never the extracted files.
