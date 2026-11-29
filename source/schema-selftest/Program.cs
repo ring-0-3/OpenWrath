@@ -195,7 +195,12 @@ namespace BinaryAssetBuilder.SchemaSelfTest
                 {
                     return rc;
                 }
-                return TestAuthoringOverlay();
+                rc = TestAuthoringOverlay();
+                if (rc != 0)
+                {
+                    return rc;
+                }
+                return TestIncludeCaseResolution();
             }
             catch (Exception ex)
             {
@@ -226,24 +231,9 @@ namespace BinaryAssetBuilder.SchemaSelfTest
                 SchemaPath = schemaPath,
                 StringHashBinDescriptors = System.Array.Empty<BinaryAssetBuilder.StringHashBinDescriptor>(),
             };
-            SchemaSet schemaSet;
-            try
-            {
-                schemaSet = new SchemaSet(false);   // production load: ReadSchema + overlay bind + Compile
-            }
-            catch (Exception ex) when (ex.ToString().Contains("Ref.xsd") || ex is System.IO.DirectoryNotFoundException
-                                       || ex.ToString().Contains("Could not find a part of the path"))
-            {
-                // PRE-EXISTING, out-of-scope cold-load hazard (not this overlay): CnC3Types.xsd includes
-                // 'includes/Ref.xsd' (lowercase) while the dir is 'Includes' — on a case-sensitive filesystem the
-                // first cold ReadSchema fails unless a warm session cache supplies the compiled schema. It blocks the
-                // WHOLE toolchain's cold load here, independent of the overlay (which runs after load). Skip the real
-                // check honestly rather than report a false failure; the synthetic overlay guard above still holds.
-                Console.WriteLine("schema-selftest: SKIP (real) — the BYO schema would not cold-load on this "
-                                  + "filesystem (pre-existing 'includes/Ref.xsd' case hazard, unrelated to the "
-                                  + "overlay): " + ex.Message.Trim());
-                return 0;
-            }
+            // Cold load through the production SchemaSet (ReadSchema resolves case-mismatched includes against the
+            // real directory entries, so EA's 'includes/Ref.xsd' vs 'Includes/' loads cleanly on a case-sensitive FS).
+            var schemaSet = new SchemaSet(false);   // production load: ReadSchema + overlay bind + Compile
             bool share = ReachesType(schemaSet, "BehaviorModules", "ShareExperience");
             bool exit = ReachesType(schemaSet, "HordeGarrisonContainModuleData", "ExitPosition");
             if (!share)
@@ -441,6 +431,58 @@ namespace BinaryAssetBuilder.SchemaSelfTest
             Console.WriteLine("schema-selftest: PASS — authoring overlay binds <ShareExperience>/<ExitPosition> " +
                               "(rejected without it; idempotent; no-op on a missing dir; file + in-memory agree).");
             return 0;
+        }
+
+        // Guards SchemaSet.ReadSchema's case-insensitive include resolution (the fix for EA's 'includes/Ref.xsd' vs
+        // 'Includes/' on a case-sensitive FS). Builds a tiny real schema tree on disk whose root includes one child
+        // with MATCHING case (Sub/child.xsd) and one with MISMATCHED case (ref 'mix/other.xsd' while the dir is 'Mix'),
+        // loads it cold through the production SchemaSet, and asserts BOTH included types resolve. No game data.
+        private static int TestIncludeCaseResolution()
+        {
+            string root = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                "openwrath-schema-case-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(root, "Sub"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(root, "Mix"));   // on disk: capital 'Mix'
+            try
+            {
+                const string header = "<?xml version='1.0'?>\n<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+                    + "targetNamespace='uri:ea.com:eala:asset' xmlns='uri:ea.com:eala:asset' elementFormDefault='qualified'>";
+                System.IO.File.WriteAllText(System.IO.Path.Combine(root, "root.xsd"), header
+                    + "<xs:include schemaLocation='Sub/child.xsd'/>"   // casing MATCHES the dir
+                    + "<xs:include schemaLocation='mix/other.xsd'/>"   // casing MISMATCHES ('mix' vs 'Mix/')
+                    + "<xs:complexType name='BaseAssetType'/><xs:complexType name='BaseInheritableAsset'/>"
+                    + "<xs:simpleType name='AssetReference'><xs:restriction base='xs:string'/></xs:simpleType>"
+                    + "<xs:simpleType name='WeakReference'><xs:restriction base='xs:string'/></xs:simpleType>"
+                    + "<xs:simpleType name='FileReference'><xs:restriction base='xs:string'/></xs:simpleType>"
+                    + "</xs:schema>");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(root, "Sub", "child.xsd"),
+                    header + "<xs:complexType name='CaseMatchChild'/></xs:schema>");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(root, "Mix", "other.xsd"),
+                    header + "<xs:complexType name='CaseMismatchChild'/></xs:schema>");
+
+                BinaryAssetBuilder.Settings.Current = new BinaryAssetBuilder.Settings
+                {
+                    SchemaPath = System.IO.Path.Combine(root, "root.xsd"),
+                    StringHashBinDescriptors = System.Array.Empty<BinaryAssetBuilder.StringHashBinDescriptor>(),
+                };
+                var set = new SchemaSet(false);   // cold load through ReadSchema's case-insensitive resolution
+                if (set.GetXmlType("CaseMatchChild") is null)
+                {
+                    return Fail("case-match include (Sub/child.xsd) did not load — a casing-correct include regressed.");
+                }
+                if (set.GetXmlType("CaseMismatchChild") is null)
+                {
+                    return Fail("case-MISMATCH include ('mix/other.xsd' vs dir 'Mix/') did not resolve — ReadSchema "
+                                + "case-insensitive resolution is not working (the includes/Ref.xsd -> Includes/ fix).");
+                }
+                Console.WriteLine("schema-selftest: PASS — ReadSchema resolves includes case-insensitively "
+                                  + "('mix/other.xsd' -> 'Mix/', and casing-correct includes still load).");
+                return 0;
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, recursive: true);
+            }
         }
 
         private static XmlSchemaSet LoadOverlay(bool apply)

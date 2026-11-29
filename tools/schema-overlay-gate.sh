@@ -54,16 +54,9 @@ if [[ ! -f "$SCHEMA" ]]; then
   exit 0
 fi
 echo "[B] real pristine+overlay reachability (production SchemaSet)"
-# Run against a THROWAWAY copy of the schema+overlay (the BYO tree is never touched). We also add a lowercase
-# 'includes' -> 'Includes' alias in the copy to sidestep a PRE-EXISTING, overlay-unrelated cold-load hazard
-# (CnC3Types.xsd references 'includes/Ref.xsd' lowercase while the dir is 'Includes'; on a case-sensitive FS the
-# first cold ReadSchema fails without a warm cache). The alias affects only this sandbox, so part B reliably runs.
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-XSD_SRC="$(cd "$(dirname "$SCHEMA")" && pwd)"
-OVL_SRC="$(cd "$(dirname "$SCHEMA")/.." && pwd)/overlay"
-mkdir -p "$WORK/kw"
-cp -r "$XSD_SRC" "$WORK/kw/xsd"
-[[ -d "$OVL_SRC" ]] && cp -r "$OVL_SRC" "$WORK/kw/overlay" || fail "overlay dir not found beside the schema: $OVL_SRC"
-[[ -d "$WORK/kw/xsd/Includes" && ! -e "$WORK/kw/xsd/includes" ]] && ln -s Includes "$WORK/kw/xsd/includes"
-dotnet "$SELFTEST" --real "$WORK/kw/xsd/$(basename "$SCHEMA")" || fail "real pristine+overlay reachability check failed (above)."
+# Loads the REAL bring-your-own schema cold through the production SchemaSet (ReadSchema now resolves EA's
+# case-mismatched includes against the real directory entries, so this works on a case-sensitive FS without
+# touching the BYO tree), applies the overlay, and asserts <ShareExperience>/<ExitPosition> are reachable.
+# LOCAL-only (CI never has the BYO schema); the BYO tree is never modified.
+dotnet "$SELFTEST" --real "$SCHEMA" || fail "real pristine+overlay reachability check failed (above)."
 echo "  schema-overlay-gate: PASS — overlay logic guarded (A); real pristine+overlay reachability checked (B)."

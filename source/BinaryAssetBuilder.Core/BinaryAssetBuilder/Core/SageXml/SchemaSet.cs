@@ -50,9 +50,55 @@ namespace BinaryAssetBuilder.Core.SageXml
             LoadSchemas(countDependencies);
         }
 
+        // Resolve an absolute path whose on-disk casing may differ from `fullPath`, segment by segment, against the
+        // real directory entries. Returns the real-cased path, or `fullPath` unchanged if no case-insensitive match
+        // exists (so the caller's StreamReader still throws the original, legible not-found error). Each segment is
+        // one directory listing only when the exact case is absent; terminates because the parent is strictly shorter.
+        private static string ResolveCaseInsensitivePath(string fullPath)
+        {
+            if (File.Exists(fullPath) || Directory.Exists(fullPath))
+            {
+                return fullPath;
+            }
+            string parent = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrEmpty(parent))
+            {
+                return fullPath;   // reached the root with no match
+            }
+            string resolvedParent = ResolveCaseInsensitivePath(parent);
+            if (!Directory.Exists(resolvedParent))
+            {
+                return fullPath;   // a parent segment could not be resolved
+            }
+            string name = Path.GetFileName(fullPath);
+            string exact = Path.Combine(resolvedParent, name);
+            if (File.Exists(exact) || Directory.Exists(exact))
+            {
+                return exact;      // only the parent's casing was off
+            }
+            foreach (string entry in Directory.EnumerateFileSystemEntries(resolvedParent))
+            {
+                if (string.Equals(Path.GetFileName(entry), name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return entry;
+                }
+            }
+            return fullPath;       // no case-insensitive match for the final segment
+        }
+
         private void ReadSchema(string baseDirectory, string schemaFile)
         {
             schemaFile = Path.IsPathRooted(schemaFile) ? Path.GetFullPath(schemaFile) : Path.GetFullPath(Path.Combine(baseDirectory, schemaFile));
+            // EA's schema was authored on Windows (case-insensitive) and references some includes with casing that
+            // does not match the on-disk tree -- e.g. CnC3Types.xsd includes "includes/Ref.xsd" while the directory
+            // is "Includes/". On a case-sensitive filesystem (OpenWrath's native Linux) the exact-case path does not
+            // exist, so a cold schema load fails. Resolve the path case-insensitively against the ACTUAL directory
+            // entries, so the pristine bring-your-own schema loads without editing it (CLAUDE.md invariant 1). Scoped
+            // to include/schema resolution; a no-op when the casing already matches (the common path -- one File.Exists).
+            if (!File.Exists(schemaFile))
+            {
+                schemaFile = ResolveCaseInsensitivePath(schemaFile);
+            }
             _currentSchema = schemaFile;
             string lower = schemaFile.ToLowerInvariant();
             if (_schemaPaths.ContainsKey(lower))
