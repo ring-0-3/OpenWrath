@@ -3511,7 +3511,16 @@ def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = F
                      f"error: no Texture record named '{name}' decoded from '{stream}' "
                      f"(rc={proc.returncode}). Try `openwrath find {name} --type Texture`, "
                      f"or pass --stream <stream>.")
-        tex = wx.parse_texture(str(txml))
+        try:
+            tex = wx.parse_texture(str(txml))
+        except Exception as e:
+            # A record typed `Texture` in the manifest can still decode to a `<RawAsset>` fallback
+            # (the decompiler raw-dumped it — e.g. some `map`-stream records). That is NOT a byte-exact
+            # Texture payload: skip it with a reason (non-strict) / clean message (strict), never a
+            # traceback. The tmp path prefix is stripped so the reason reads cleanly.
+            return _tex_fail(strict, "invalid",
+                     f"error: '{name}' in '{stream}' did not decode to a typed Texture "
+                     f"({str(e).split(': ', 1)[-1]}).")
         if tex.is_ondemand or not tex.payload_b64:
             return _tex_fail(strict, "nopayload",
                      f"error: Texture '{name}' carries no <Payload> (nothing to format-match).")
@@ -4255,12 +4264,15 @@ def cmd_ui_gallery(args) -> int:
     blender_present = shutil.which("blender") is not None
 
     for stream in streams:
+        # One stream's trouble (missing provider, index/decompress failure) must never abort the whole
+        # sweep — report it and move on (SystemExit is raised by the inner sys.exit paths; it is NOT an
+        # Exception subclass, so both are caught).
         try:
             idx = load_stream_index(cfg, None, stream)
-        except SystemExit as e:                     # a provider-less stream: report, don't abort
+            buckets = _gallery_classify(idx)
+        except (SystemExit, Exception) as e:
             print(f"  (skip stream '{stream}': {e})")
             continue
-        buckets = _gallery_classify(idx)
         n_tex, n_sub, n_od = (len(buckets["textures"]), len(buckets["subimages"]),
                               len(buckets["ondemand"]))
         print(f"  [{stream}] {n_tex} Texture, {n_sub} sub-image, {n_od} OnDemandTexture")
@@ -4270,7 +4282,13 @@ def cmd_ui_gallery(args) -> int:
             references.append((e["inst"], stream))
         if not buckets["textures"]:
             continue
-        work = _decompress_base_stream(cfg, stream, args.no_cache)   # decompress ONCE per stream
+        try:
+            work = _decompress_base_stream(cfg, stream, args.no_cache)   # decompress ONCE per stream
+        except (SystemExit, Exception) as e:
+            print(f"  (skip stream '{stream}' textures: decompress failed: {e})")
+            for hit in buckets["textures"]:
+                skips.append((hit["inst"], stream, f"stream decompress failed: {e}"))
+            continue
         try:
             for hit in buckets["textures"]:
                 name = hit["inst"]
@@ -4281,6 +4299,9 @@ def cmd_ui_gallery(args) -> int:
                         references.append((name, stream))
                     else:
                         skips.append((name, stream, sk.reason.replace("error: ", "")))
+                    continue
+                except Exception as e:                # backstop: one odd record never aborts the sweep
+                    skips.append((name, stream, f"decode failed: {e}"))
                     continue
                 base = f"{stream}__{name}"
                 dds_path = out / f"{base}.dds"

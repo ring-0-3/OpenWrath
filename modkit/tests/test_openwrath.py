@@ -945,6 +945,28 @@ def test_gallery_index_html_has_every_section_no_silent_drop():
         assert token in html, f"missing from gallery HTML: {token!r}"
 
 
+def test_gallery_rawasset_fallback_is_a_clean_skip_not_a_crash():
+    """Regression: a record typed `Texture` in the manifest can decode to a `<RawAsset>` fallback
+    (the decompiler raw-dumped it — hit on the `map` stream's AUGarArmor). `parse_texture` rejects it;
+    the gallery must bucket that as skip-with-reason, never let the ValueError abort the whole sweep.
+    Guards (a) the trigger (parse_texture raises on a non-Texture root) and (b) the reason-cleaning
+    that strips the tmp path so the skip line reads cleanly."""
+    sys.path.insert(0, str(OPENWRATH.parent.parent / "blender"))
+    from openwrath_import import w3x_xml as wx
+    tmp = Path(tempfile.mkdtemp(prefix="ow-rawasset-")) / "Texture.AUGarArmor.xml"
+    tmp.write_text('<?xml version="1.0"?>\n'
+                   '<AssetDeclaration xmlns="uri:ea.com:eala:asset">\n'
+                   '  <RawAsset id="AUGarArmor"><Data>deadbeef</Data></RawAsset>\n'
+                   '</AssetDeclaration>\n', encoding="utf-8")
+    try:
+        wx.parse_texture(str(tmp))
+        assert False, "parse_texture must reject a <RawAsset> root (the trigger)"
+    except ValueError as e:
+        assert "RawAsset" in str(e)
+        reason = str(e).split(": ", 1)[-1]          # the gallery's reason-cleaning
+        assert reason.startswith("not a Texture") and str(tmp) not in reason   # tmp path stripped
+
+
 def test_gallery_blender_batch_skips_when_absent_or_empty():
     """The compressed tier is skip-if-absent: with no jobs (or no Blender) the batch is a no-op that
     returns the empty produced-set — the caller keeps those as DDS-only, never fails."""
