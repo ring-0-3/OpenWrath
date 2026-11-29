@@ -22,23 +22,33 @@ command (`explorer.exe .`). That's the only Windows↔Linux crossing in the norm
 | **Kane's Wrath** (installed on Windows) | your own copy | reading the streams |
 | **KW Mod SDK schemas** (`CnC3Types.xsd` + its `xsd/` includes) | the **Kane's Wrath Mod SDK** (see below) | the decoder walks records by schema — **required** |
 
-**Where to get the KW Mod SDK — the official source.** EA published their own modding support (schemas, XML asset
+**Where the KW Mod SDK comes from — and how you get it.** EA published their own modding support (schemas, XML asset
 tree, shaders, map source) on their **official GitHub**:
 
 > **https://github.com/electronicarts/CnC_Modding_Support** → the **`Kanes Wrath/`** folder (GPL v3, archived for
 > preservation).
 
-Download the repo (green **Code → Download ZIP**, or `git clone`), and use the `Kanes Wrath/` subtree. What this guide
-needs lives under:
-- `Kanes Wrath/Schemas/` — the `.xsd` tree (**contains `CnC3Types.xsd`**) → goes to `schemas/kw/xsd/` (step 4).
-- `Kanes Wrath/Xml/` — the authoring XML tree (the `sdk` path, if you also want to compile).
+**You do not have to download or copy this by hand.** After you build OpenWrath (steps 1–3), **one command** fetches
+the schema from EA's official repo, places it where the decoder expects it, and **verifies it against OpenWrath's
+pinned baseline**:
 
-> ⚠ **Use the `Kanes Wrath/` folder, not `Tiberium Wars/`.** They are different games on the same SAGE engine and
-> their schemas **differ** — KW's `CnC3Types.xsd` is not TW's (finding 0020's TW-vs-KW trap). Verified: EA's official
-> KW `CnC3Types.xsd` is byte-exact what OpenWrath expects.
+```bash
+openwrath fetch-sdk          # fetch EA-official Kanes Wrath/Schemas/ -> schemas/kw/xsd/ -> verify
+```
+
+That's step 4 below. (The manual download/copy is kept only as an **offline fallback**.) What the fetch covers:
+- `Kanes Wrath/Schemas/` — the `.xsd` tree (**contains `CnC3Types.xsd`**) → `schemas/kw/xsd/`. **This is the default
+  fetch**, and all you need for extraction / `ui-gallery`.
+- `Kanes Wrath/Xml/` — the authoring XML tree (the `sdk` path, only if you also want to **compile**) → `openwrath
+  fetch-sdk --with-xml`.
+
+> ⚠ **KW, not Tiberium Wars.** They are different games on the same SAGE engine and their schemas **differ** — KW's
+> `CnC3Types.xsd` is not TW's (finding 0020's TW-vs-KW trap). `fetch-sdk` pins EA's **Kanes Wrath** schema and refuses
+> if the fetched bytes don't match the baseline, so you can't silently get the wrong one.
 >
-> *(Community repackages exist too — e.g. the "KanesWrath-MODSDK-2020" GitHub repo, or WrathEd on ModDB — and their
-> KW content is the same assets; but EA's own repo above is the authoritative source.)*
+> *(Community repackages exist too — e.g. "KanesWrath-MODSDK-2020", or WrathEd on ModDB — same KW assets; but EA's own
+> repo is the authoritative source `fetch-sdk` uses. The 2 authorable elements EA's published schema happens to omit
+> are supplied by OpenWrath's own tracked `schemas/kw/overlay/`, applied automatically at schema-load.)*
 
 The base-stream manifests and (optional) StringHashes are **generated for you** by the CLI from the inputs above
 (steps 5c/5d) — you don't hand-extract them.
@@ -128,28 +138,50 @@ openwrath --help        # should print the command list
 
 ---
 
-## 4. Find your Windows game + SDK from WSL
+## 4. Get the KW schema (one command) + find your game
 
-Your Windows `C:` drive is `/mnt/c` inside WSL. Locate the two inputs:
+**a. Fetch the schema from EA's official repo — the primary path:**
+```bash
+cd ~/cnc-kw-bab
+openwrath fetch-sdk
+```
+This downloads **only** `Kanes Wrath/Schemas/` from EA's official repo at a **pinned commit**, places it into
+`schemas/kw/xsd/` (the gitignored BYO location — it is never committed), and **verifies it against OpenWrath's baseline
+(`inputs.sha256`)**, refusing if a single byte drifts (wrong commit, changed repo, corrupted download). On success it
+sets your `schema` config for you and prints the EA source + commit + license. It needs `git` (already installed in
+step 1) and network access.
 
-- **Game install** (the folder with `CNC3EP1.exe`), e.g.
-  `/mnt/c/Program Files (x86)/Steam/steamapps/common/CommandAndConquer3KanesWrath` — yours may differ (EA App /
-  disc installs live elsewhere). Find it with, e.g.:
-  ```bash
-  ls "/mnt/c/Program Files (x86)/"*/**/CNC3EP1.exe 2>/dev/null
-  ```
-- **Mod SDK schemas** — after installing/unzipping the Mod SDK on Windows (e.g. `C:\kw-mod-sdk`), copy its `xsd` tree
-  into the repo so `schemas/kw/xsd/CnC3Types.xsd` exists:
-  ```bash
-  mkdir -p ~/cnc-kw-bab/schemas/kw/xsd
-  # 1. find the schema in your unzipped SDK:
-  find /mnt/c/kw-mod-sdk -iname CnC3Types.xsd 2>/dev/null
-  # 2. copy the WHOLE folder that contains it (adjust <path-to> to what the find printed):
-  cp -r "/mnt/c/kw-mod-sdk/<path-to>/xsd/." ~/cnc-kw-bab/schemas/kw/xsd/
-  ls ~/cnc-kw-bab/schemas/kw/xsd/CnC3Types.xsd    # must exist
-  ```
-  (Alternatively leave the SDK on the Windows side and just set the `schema` config value in step 5 to the full
-  `/mnt/c/...CnC3Types.xsd` path.)
+Also want to **compile** (not just extract/view)? Add EA's authoring XML tree too:
+```bash
+openwrath fetch-sdk --with-xml      # also fetches Kanes Wrath/Xml/ -> schemas/kw/xml/, sets `sdk`
+```
+(`--with-xml` is honestly flagged as **not** baseline-verified — the XML tree has no pinned baseline yet.)
+
+**b. Find your game install.** Your Windows `C:` drive is `/mnt/c` inside WSL. The game folder holds `CNC3EP1.exe`, e.g.
+`/mnt/c/Program Files (x86)/Steam/steamapps/common/CommandAndConquer3KanesWrath` — yours may differ (EA App / disc
+installs live elsewhere). `openwrath init`/`detect` (step 5) usually finds it; to locate it yourself:
+```bash
+ls "/mnt/c/Program Files (x86)/"*/**/CNC3EP1.exe 2>/dev/null
+```
+
+> **Tip:** `openwrath init --fetch-sdk` runs the fetch above **and** the guided setup in one go. (Plain `init`/`detect`
+> never touch the network.)
+
+### Fallback — fetch is unavailable (offline / air-gapped / you already have the SDK)
+
+If you can't reach GitHub from WSL, or you already unzipped the Mod SDK (or a community repackage) on Windows, point
+`fetch-sdk` at that **local** copy — it still places + verifies, just without downloading:
+```bash
+openwrath fetch-sdk --from "/mnt/c/kw-mod-sdk"     # a dir containing 'Kanes Wrath/Schemas/' (or the Schemas dir itself)
+```
+Or do it fully by hand (last resort), then set `schema` in step 5:
+```bash
+mkdir -p ~/cnc-kw-bab/schemas/kw/xsd
+find /mnt/c/kw-mod-sdk -iname CnC3Types.xsd 2>/dev/null          # locate the schema in your unzipped SDK
+cp -r "/mnt/c/kw-mod-sdk/<path-to>/xsd/." ~/cnc-kw-bab/schemas/kw/xsd/
+ls ~/cnc-kw-bab/schemas/kw/xsd/CnC3Types.xsd                     # must exist
+```
+(You can verify a hand-placed tree afterward with `python3 tools/verify-inputs.py --root schema`.)
 
 ---
 
@@ -172,8 +204,8 @@ already set. It will fill in `openwrath` (the repo) and often more; it prints ea
 openwrath show                             # view the current config + which paths resolve
 nano ~/.config/openwrath/config.toml       # plain TOML; set the missing paths
 ```
-Make sure `game_install` points at your `/mnt/c/...` game folder, and `schema` at your `CnC3Types.xsd` (only needed
-here if you did **not** copy the SDK `xsd` tree into `schemas/kw/xsd/` in step 4).
+Make sure `game_install` points at your `/mnt/c/...` game folder. `schema` is already set if you ran `openwrath
+fetch-sdk` in step 4 — only set it by hand if you took the manual fallback and left the SDK on the Windows side.
 
 **c. Generate the base manifests (from your own install):**
 ```bash
@@ -232,7 +264,11 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
   terminal).
 - **`show` says `game_install` MISSING** — the `/mnt/c/...` path is wrong or quoted badly; paths with spaces need
   quotes. Confirm with `ls "<path>/CNC3EP1.exe"`.
-- **`schema` MISSING** — you haven't placed the Mod SDK `CnC3Types.xsd` (step 4); OpenWrath can't decode without it.
+- **`schema` MISSING** — run `openwrath fetch-sdk` (step 4a); it fetches EA's official `CnC3Types.xsd`, places it, and
+  sets the config. OpenWrath can't decode without it. (Offline? `openwrath fetch-sdk --from <local-sdk>`.)
+- **`fetch-sdk` says "DRIFT … refusing"** — the downloaded schema didn't match OpenWrath's pinned baseline: you fetched
+  a different commit/repo, or the download corrupted. The files were placed but not trusted; re-run `fetch-sdk`
+  (optionally `--force`). Don't work around it — a drifted schema means a wrong/incomplete decode.
 - **`Couldn't find a valid ICU package installed on the system`** (when running `dotnet`) — the script-installed
   .NET didn't pull system deps; install ICU: `sudo apt-get install -y libicu-dev` (step 1c). As a last-resort
   fallback without ICU: `export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` — but `libicu-dev` is the proper fix.

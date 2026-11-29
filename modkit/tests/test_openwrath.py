@@ -1510,6 +1510,147 @@ def test_no_tracer_format_arg_mismatch_in_source():
         f"  {Path(f).name}:{ln}  max{{{mx}}} but {n} args :: {fmt}" for f, ln, mx, n, fmt in bad)
 
 
+# --- fetch-sdk (EA official schema fetch -> place -> verify) -----------------------------
+def _make_fetchsdk_repo(tmp: Path) -> Path:
+    """A minimal sandbox 'repo' for fetch-sdk: the REAL verify-inputs.py + a tracked overlay + empty schemas/kw.
+    openwrath_dir() is redirected here so nothing touches the actual repo tree."""
+    import shutil
+    repo = tmp / "repo"
+    (repo / "tools").mkdir(parents=True)
+    shutil.copy2(OPENWRATH.parent.parent / "tools" / "verify-inputs.py", repo / "tools" / "verify-inputs.py")
+    (repo / "schemas/kw/overlay").mkdir(parents=True)
+    (repo / "schemas/kw/overlay" / "x.overlay.xml").write_text("<SchemaOverlay/>")
+    return repo
+
+
+def make_ea_schema_fixture(base: Path) -> Path:
+    """A tiny stand-in for EA's 'Kanes Wrath/Schemas/' subtree (the clone layout fetch-sdk reads)."""
+    sch = base / "Kanes Wrath" / "Schemas"
+    (sch / "Sub").mkdir(parents=True)
+    (sch / "CnC3Types.xsd").write_text("<?xml version='1.0'?><xs:schema/>")
+    (sch / "Sub" / "Other.xsd").write_text("<?xml version='1.0'?><xs:schema/>")
+    return base
+
+
+def _seed_schema_baseline(repo: Path):
+    """Seed repo/inputs.sha256 from the already-placed schema tree (what a maintainer does once vs a clean set)."""
+    import subprocess
+    xsd = repo / "schemas/kw/xsd" / "CnC3Types.xsd"
+    env = dict(os.environ, KW_SCHEMA=str(xsd))
+    r = subprocess.run(["python3", str(repo / "tools" / "verify-inputs.py"),
+                        "--baseline", "--root", "schema", "--i-verified-this-set-is-clean"],
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"baseline seed failed: {r.stderr or r.stdout}"
+
+
+def test_fetch_sdk_places_tree_and_sets_config():
+    """fetch-sdk --from <local fixture> places the xsd tree under schemas/kw/xsd/ (preserving layout) and
+    points the schema config at the placed CnC3Types.xsd. No network."""
+    sb = Sandbox()
+    saved = ow.openwrath_dir
+    try:
+        repo = _make_fetchsdk_repo(sb.tmp)
+        ow.openwrath_dir = lambda: repo
+        fix = make_ea_schema_fixture(sb.tmp / "ea")
+        with _muted():
+            rc = ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=str(fix)))
+        assert rc == 0
+        assert (repo / "schemas/kw/xsd/CnC3Types.xsd").exists()
+        assert (repo / "schemas/kw/xsd/Sub/Other.xsd").exists(), "subfolder layout must be preserved"
+        assert ow.read_config().get("schema") == str(repo / "schemas/kw/xsd/CnC3Types.xsd")
+    finally:
+        ow.openwrath_dir = saved
+        sb.close()
+
+
+def test_fetch_sdk_verifies_green_when_matching_baseline():
+    """When the placed tree matches inputs.sha256, fetch-sdk re-verifies clean (exit 0)."""
+    sb = Sandbox()
+    saved = ow.openwrath_dir
+    try:
+        repo = _make_fetchsdk_repo(sb.tmp)
+        ow.openwrath_dir = lambda: repo
+        fix = make_ea_schema_fixture(sb.tmp / "ea")
+        with _muted():
+            ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=str(fix)))
+        _seed_schema_baseline(repo)                 # baseline now matches the fixture bytes
+        with _muted():                              # re-fetch identical bytes -> verify GREEN
+            rc = ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=True, from_dir=str(fix)))
+        assert rc == 0
+    finally:
+        ow.openwrath_dir = saved
+        sb.close()
+
+
+def test_fetch_sdk_refuses_on_drift():
+    """A single flipped byte vs the baseline makes fetch-sdk REFUSE (loud SystemExit) — never auto-accept
+    (CLAUDE.md invariant 4; it must not re-baseline to silence drift)."""
+    sb = Sandbox()
+    saved = ow.openwrath_dir
+    try:
+        repo = _make_fetchsdk_repo(sb.tmp)
+        ow.openwrath_dir = lambda: repo
+        fix = make_ea_schema_fixture(sb.tmp / "ea")
+        with _muted():
+            ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=str(fix)))
+        _seed_schema_baseline(repo)
+        # Drift the fixture (as if a wrong commit / corrupted download), then re-fetch.
+        (fix / "Kanes Wrath/Schemas/CnC3Types.xsd").write_text("<?xml version='1.0'?><xs:schema >TAMPERED</xs:schema>")
+        raised = False
+        try:
+            with _muted():
+                ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=True, from_dir=str(fix)))
+        except SystemExit as e:
+            raised = True
+            assert "DRIFT" in str(e) or "drift" in str(e).lower()
+        assert raised, "fetch-sdk must refuse (SystemExit) when the fetched schema drifts from the baseline"
+    finally:
+        ow.openwrath_dir = saved
+        sb.close()
+
+
+def test_fetch_sdk_no_clobber_without_force():
+    """With an existing non-empty schemas/kw/xsd/, fetch-sdk refuses unless --force (and does not re-download)."""
+    sb = Sandbox()
+    saved = ow.openwrath_dir
+    try:
+        repo = _make_fetchsdk_repo(sb.tmp)
+        ow.openwrath_dir = lambda: repo
+        fix = make_ea_schema_fixture(sb.tmp / "ea")
+        with _muted():
+            ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=str(fix)))
+        raised = False
+        try:
+            with _muted():
+                ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=str(fix)))
+        except SystemExit as e:
+            raised = True
+            assert "already exists" in str(e)
+        assert raised, "fetch-sdk must refuse to clobber an existing schema tree without --force"
+        # --force re-places cleanly.
+        with _muted():
+            rc = ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=True, from_dir=str(fix)))
+        assert rc == 0
+    finally:
+        ow.openwrath_dir = saved
+        sb.close()
+
+
+def test_fetch_sdk_byo_path_gitignored_overlay_tracked():
+    """The staging guarantee: the REAL repo gitignores the BYO schema path (so a fetch never stages EA bytes),
+    while the OpenWrath-owned overlay IS trackable. Encodes the zero-EA + invariant-1 contract directly."""
+    import subprocess
+    repo = OPENWRATH.parent.parent
+    if not (repo / ".git").exists():
+        return  # not a git checkout (e.g. packaged modkit) — nothing to assert
+    ign = subprocess.run(["git", "-C", str(repo), "check-ignore", "schemas/kw/xsd/CnC3Types.xsd"],
+                         capture_output=True, text=True)
+    assert ign.returncode == 0, "schemas/kw/xsd/ must be gitignored (BYO; EA bytes never committed)"
+    trk = subprocess.run(["git", "-C", str(repo), "check-ignore", "schemas/kw/overlay/authoring-completions.overlay.xml"],
+                         capture_output=True, text=True)
+    assert trk.returncode != 0, "schemas/kw/overlay/ must be trackable (owned schema overlay, not ignored)"
+
+
 # --- runner (used when pytest is absent) -------------------------------------------------
 def _run_all():
     tests = [v for k, v in sorted(globals().items())

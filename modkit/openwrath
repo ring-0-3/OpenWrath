@@ -15,6 +15,7 @@ Design rules (hard):
 
 Subcommands:
   init          guided setup: auto-detect, confirm bring-your-own paths, write the config (Enter-to-accept)
+  fetch-sdk     download EA's OFFICIAL KW Mod SDK schema (pinned commit) -> schemas/kw/xsd/, verify vs baseline
   detect        auto-discover this machine's KW install / prefix / mods / SDK and write the config
   show          print the resolved config and flag anything missing
   gen-stringhashes   build the master StringHashes.xml from your own SDK (compiles with -scd, merges)
@@ -44,6 +45,20 @@ _VERBOSE = False
 def vlog(msg: str) -> None:
     if _VERBOSE:
         print(msg, file=sys.stderr)
+
+# --- EA's official, published modding content (fetched to the user's own BYO path; NEVER shipped) -------
+# `openwrath fetch-sdk` directs the USER'S machine to download EA's officially-published KW Mod SDK from EA's
+# OWN public repo — the same download a user would do by hand — into the gitignored BYO schema path, then
+# verifies it against the pinned baseline (tools/verify-inputs.py). OpenWrath still ships ZERO EA bytes.
+# The commit is HARD-PINNED (the repo is archived, so its tip is stable): never float on a branch, for
+# reproducibility + supply-chain safety. This exact commit's `Kanes Wrath/Schemas/` is byte-identical to the
+# pristine `schema` root in inputs.sha256 (the 2 authoring completions EA omits live in schemas/kw/overlay/,
+# applied at schema-load — so a correct fetch verifies GREEN by construction).
+EA_MODDING_REPO = "https://github.com/electronicarts/CnC_Modding_Support.git"
+EA_MODDING_COMMIT = "3aad8e412961ab543192ae70f8503dc8e178e095"
+EA_SCHEMA_SUBTREE = "Kanes Wrath/Schemas"   # -> schemas/kw/xsd/  (the decoder's schema tree; the DEFAULT fetch)
+EA_XML_SUBTREE = "Kanes Wrath/Xml"          # -> schemas/kw/xml/  (authoring XML; only needed to COMPILE; opt-in)
+EA_MODDING_LICENSE = "GPL v3 (EA-official, archived for preservation)"
 
 # --- Game facts (NOT user paths; constants about Kane's Wrath itself) --------------------
 APPID = "24810"
@@ -3125,6 +3140,11 @@ def cmd_init(args) -> int:
     if auto:
         print("  (non-interactive: accepting detected / validated defaults)\n")
 
+    if getattr(args, "fetch_sdk", False):    # opt-in: plain `init` never touches the network
+        print("→ fetch-sdk: downloading EA's official KW schema first...\n")
+        cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=None))
+        print()
+
     cfg = read_config()                      # idempotent: keep whatever is already good
     root, install, prefix = find_install_and_prefix()
     repo = openwrath_dir()
@@ -3175,6 +3195,177 @@ def cmd_init(args) -> int:
         print("  modkit/openwrath mod bake <dir>   # build a mod")
     else:
         print("  fill the remaining paths above (see SETUP.md), then re-run `openwrath init`")
+    return 0
+
+
+# --- openwrath fetch-sdk: fetch EA's OFFICIAL KW Mod SDK schema -> place -> verify --------
+# Replaces the single most painful BYO step (hunt down the Mod SDK, copy the xsd tree) with one
+# command: fetch from EA's own public repo at a PINNED commit, place into the gitignored BYO path,
+# and VERIFY against inputs.sha256 (refuse on drift). OpenWrath ships zero EA bytes — this just
+# orchestrates the user's own download (the recipient-side-assembler pattern, finding 0017).
+# verify-inputs.py's exit codes are STABLE (documented in that file): 0 OK, 3 no-baseline, 4 no-roots,
+# 5 DRIFT (hard-refuse). Referenced here by value so the two tools stay decoupled.
+_VERIFY_INPUTS_DRIFT = 5
+
+
+def _git(cmd: list[str], cwd, desc: str):
+    import subprocess
+    r = subprocess.run(["git"] + cmd, cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"error: {desc} failed:\n{(r.stderr or r.stdout).strip()}\n"
+                 "  (network/offline? you can instead point --from at a local clone of EA's repo.)")
+    return r
+
+
+def _fetch_ea_clone(subtrees: list[str]):
+    """Sparse + partial (blob:none) checkout of the PINNED EA commit, fetching ONLY `subtrees`. Returns a
+    temp clone dir (caller removes it). Dependency-light: git only (already a prereq). GitHub serves a fetch
+    of a specific commit SHA, so we never float on a branch."""
+    import shutil, tempfile
+    if shutil.which("git") is None:
+        sys.exit("error: git not found — fetch-sdk needs git (or use --from <local-clone-of-EA-repo>).")
+    tmp = Path(tempfile.mkdtemp(prefix="openwrath-fetch-sdk-"))
+    _git(["init", "-q"], tmp, "git init")
+    _git(["remote", "add", "origin", EA_MODDING_REPO], tmp, "git remote add")
+    _git(["sparse-checkout", "init", "--cone"], tmp, "git sparse-checkout init")
+    _git(["sparse-checkout", "set", *subtrees], tmp, "git sparse-checkout set")
+    print(f"  fetching {EA_MODDING_REPO}")
+    print(f"  pinned commit {EA_MODDING_COMMIT}")
+    print(f"  subtree(s): {', '.join(subtrees)}")
+    _git(["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", EA_MODDING_COMMIT],
+         tmp, "git fetch (pinned commit)")
+    _git(["checkout", "-q", "FETCH_HEAD"], tmp, "git checkout")
+    return tmp
+
+
+def _subtree_source(root: Path, subtree: str, sentinel: str | None):
+    """Where a subtree's files live under `root`: the clone layout `<root>/<subtree>`, or — when `sentinel`
+    is given and present directly under `root` — `root` itself (user pointed --from straight at the subtree)."""
+    cand = root / subtree
+    if cand.is_dir():
+        return cand
+    if sentinel and (root / sentinel).exists():
+        return root
+    return None
+
+
+def _place_tree(src: Path, dest: Path, force: bool, label: str) -> int:
+    """Copy the CONTENTS of `src` into `dest` (into the gitignored BYO path; never staged). No-clobber unless
+    `force`. Returns the number of files placed."""
+    import shutil
+    if dest.exists() and any(dest.iterdir()):
+        if not force:
+            sys.exit(f"error: {dest} already exists and is not empty — refusing to clobber the {label} tree "
+                     f"(re-run with --force to re-fetch + overwrite).")
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src.iterdir()):
+        target = dest / item.name
+        if item.is_dir():
+            shutil.copytree(item, target)
+        else:
+            shutil.copy2(item, target)
+    return sum(1 for p in dest.rglob("*") if p.is_file())
+
+
+def cmd_fetch_sdk(args) -> int:
+    import shutil, subprocess
+    repo = openwrath_dir()
+    xsd_dest = repo / "schemas/kw/xsd"
+    xml_dest = repo / "schemas/kw/xml"
+    with_xml = bool(getattr(args, "with_xml", False))
+    force = bool(getattr(args, "force", False))
+    from_dir = getattr(args, "from_dir", None)
+
+    print("openwrath fetch-sdk — fetch EA's OFFICIAL KW Mod SDK schema, place it, and verify\n")
+
+    # No-clobber pre-check BEFORE any fetch, so we fail fast and never download for nothing.
+    if xsd_dest.exists() and any(xsd_dest.iterdir()) and not force:
+        sys.exit(f"error: {xsd_dest.relative_to(repo)} already exists and is not empty.\n"
+                 "       fetch-sdk refuses to clobber an existing schema tree. Re-run with --force to\n"
+                 "       re-fetch + overwrite it (it is re-verified against the baseline either way).")
+    if with_xml and xml_dest.exists() and any(xml_dest.iterdir()) and not force:
+        sys.exit(f"error: {xml_dest.relative_to(repo)} already exists and is not empty — pass --force to overwrite.")
+
+    subtrees = [EA_SCHEMA_SUBTREE] + ([EA_XML_SUBTREE] if with_xml else [])
+    cleanup = None
+    if from_dir:
+        root = Path(from_dir).expanduser().resolve()
+        if not root.is_dir():
+            sys.exit(f"error: --from {root} is not a directory.")
+        print(f"  source: local EA tree {root}  (offline / air-gapped — no network fetch)")
+    else:
+        root = _fetch_ea_clone(subtrees)
+        cleanup = root
+
+    xml_placed = False
+    try:
+        schema_src = _subtree_source(root, EA_SCHEMA_SUBTREE, "CnC3Types.xsd")
+        if schema_src is None:
+            sys.exit(f"error: could not find '{EA_SCHEMA_SUBTREE}' (nor a CnC3Types.xsd) under {root}.")
+        n = _place_tree(schema_src, xsd_dest, force, "schema")
+        print(f"  placed {n} schema file(s) -> {xsd_dest.relative_to(repo)}/")
+
+        if with_xml:
+            xml_src = _subtree_source(root, EA_XML_SUBTREE, None)
+            if xml_src is None:
+                print(f"  ⚠ --with-xml: '{EA_XML_SUBTREE}' not found under the source — XML not placed.")
+            else:
+                nx = _place_tree(xml_src, xml_dest, force, "xml")
+                xml_placed = True
+                print(f"  placed {nx} XML file(s) -> {xml_dest.relative_to(repo)}/")
+    finally:
+        if cleanup is not None:
+            shutil.rmtree(cleanup, ignore_errors=True)
+
+    # Verify the SCHEMA root against the pinned baseline — refuse (loud, non-zero) on any drift (invariant 4).
+    print("\nverifying the placed schema against inputs.sha256 (schema root)...")
+    vi = repo / "tools/verify-inputs.py"
+    env = dict(os.environ, KW_SCHEMA=str(xsd_dest / "CnC3Types.xsd"))
+    r = subprocess.run(["python3", str(vi), "--root", "schema"], env=env, capture_output=True, text=True)
+    out = (r.stdout or "").strip()
+    err = (r.stderr or "").strip()
+    if out:
+        print("  " + out.replace("\n", "\n  "))
+    if r.returncode == _VERIFY_INPUTS_DRIFT:
+        if err:
+            print("  " + err.replace("\n", "\n  "), file=sys.stderr)
+        sys.exit("error: the fetched schema DRIFTS from the pinned baseline (above) — refusing.\n"
+                 "       A correct fetch of the pinned EA commit is byte-exact vs inputs.sha256, so drift means\n"
+                 "       a wrong commit/branch, a changed repo, or a corrupted download. Nothing was verified; the\n"
+                 "       files are placed but NOT trusted. Do not re-baseline to silence this (CLAUDE.md invariant 4).")
+    if r.returncode != 0:
+        # no-baseline (3) / no-roots (4): can't enforce, but the placement succeeded — say so honestly.
+        if err:
+            print("  " + err.replace("\n", "\n  "), file=sys.stderr)
+        print("  ⚠ could not verify against a baseline (no inputs.sha256 / roots) — placement done, UNVERIFIED.")
+
+    # The 2 authoring completions EA's published SDK omits live in the tracked overlay, applied at schema-load.
+    overlay_dir = repo / "schemas/kw/overlay"
+    if overlay_dir.is_dir() and any(overlay_dir.glob("*.overlay.xml")):
+        print("  overlay: schemas/kw/overlay/ present — the authoring completions EA's SDK omits "
+              "(ShareExperience, HordeGarrison ExitPosition) are applied at schema-load.")
+    else:
+        print("  ⚠ overlay: schemas/kw/overlay/ missing — 2 authorable elements EA omits will not resolve.")
+
+    # Point the config at the placed schema (and the XML tree, if fetched). write_config only — nothing staged.
+    cfg = read_config()
+    cfg["schema"] = str(xsd_dest / "CnC3Types.xsd")
+    if xml_placed:
+        cfg["sdk"] = str(xml_dest)
+    write_config(cfg)
+    print(f"\n  config: schema -> {cfg['schema']}")
+    if xml_placed:
+        print(f"  config: sdk    -> {cfg['sdk']}")
+        print("  ⚠ XML is NOT baseline-verified: inputs.sha256 has no sdk/xml root. EA's OFFICIAL Xml/ may differ")
+        print("    from a community repackage (e.g. KanesWrath-MODSDK-2020) a prior `sdk` may have used. Re-baselining")
+        print("    the compile inputs is a separate, deliberate maintainer action — NOT done here.")
+
+    print(f"\nsource: {EA_MODDING_REPO}")
+    print(f"commit: {EA_MODDING_COMMIT}")
+    print(f"license: {EA_MODDING_LICENSE}")
+    print("\nEA's own files were downloaded to your gitignored BYO path; OpenWrath ships none of them "
+          "and never commits them.")
     return 0
 
 
@@ -4481,7 +4672,22 @@ def main() -> int:
                      help="accept detected/validated defaults without prompting (CI-safe)")
     ini.add_argument("-y", "--yes", dest="yes", action="store_true",
                      help="assume yes — accept all defaults without prompting")
+    ini.add_argument("--fetch-sdk", dest="fetch_sdk", action="store_true",
+                     help="also run `fetch-sdk` first (download EA's official KW schema + verify); "
+                          "plain `init` never touches the network")
     ini.set_defaults(func=cmd_init)
+    fs = sub.add_parser("fetch-sdk", parents=[common],
+                        help="download EA's OFFICIAL KW Mod SDK schema (pinned commit) into schemas/kw/xsd/ "
+                             "and verify it against the baseline (refuses on drift)")
+    fs.add_argument("--with-xml", dest="with_xml", action="store_true",
+                    help="also fetch EA's 'Kanes Wrath/Xml/' authoring tree (needed only to COMPILE); "
+                         "honestly flagged as NOT baseline-verified")
+    fs.add_argument("--from", dest="from_dir", metavar="DIR",
+                    help="use a LOCAL clone of EA's repo (containing 'Kanes Wrath/Schemas/') instead of "
+                         "fetching — offline / air-gapped, or when you already have it")
+    fs.add_argument("--force", action="store_true",
+                    help="re-fetch and overwrite an existing schemas/kw/xsd/ (re-verified either way)")
+    fs.set_defaults(func=cmd_fetch_sdk)
     gsh = sub.add_parser("gen-stringhashes", parents=[common],
                          help="generate the master StringHashes.xml from your SDK (needs sdk + schema)")
     gsh.add_argument("--out", help="output path (default: $XDG_DATA_HOME/openwrath/StringHashes.xml)")
