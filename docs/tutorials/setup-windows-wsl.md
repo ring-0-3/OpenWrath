@@ -117,7 +117,9 @@ cd ~
 wget https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz   # match the current version at blender.org/download
 tar -xf blender-5.3.0-linux-x64.tar.xz
 echo 'export PATH="$HOME/blender-5.3.0-linux-x64:$PATH"' >> ~/.bashrc && source ~/.bashrc
-blender --version          # must print the version with NO snap/error before you install the add-on
+# minimal WSL Ubuntu lacks the X11/GL libs the tarball links (needed even for --background):
+sudo apt-get install -y libsm6 libxext6 libxrender1 libxfixes3 libxxf86vm1 libxi6 libxkbcommon0 libgl1 libglu1-mesa libglib2.0-0
+blender --version          # must print the version cleanly before you install the add-on
 # alternative: sudo apt install blender   (older build, but fine for headless use)
 # AVOID `snap install blender` on WSL: snapd is flaky under WSL — the snap can report "installed" yet fail to mount,
 #   so `blender` errors with `cannot find installed snap "blender" ... missing file .../meta/snap.yaml`.
@@ -311,7 +313,10 @@ cd ~
 wget https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz   # match the current version at blender.org/download
 tar -xf blender-5.3.0-linux-x64.tar.xz
 echo 'export PATH="$HOME/blender-5.3.0-linux-x64:$PATH"' >> ~/.bashrc && source ~/.bashrc
-blender --version          # confirm it RUNS before installing the add-on
+# a minimal WSL Ubuntu lacks the X11/GL libs the tarball links (needed even for --background):
+sudo apt-get install -y libsm6 libxext6 libxrender1 libxfixes3 libxxf86vm1 libxi6 libxkbcommon0 libgl1 libglu1-mesa libglib2.0-0
+blender --version          # must print the version cleanly before installing the add-on
+# still "error while loading shared libraries: libFoo.so.N"? list the gaps:  ldd "$(command -v blender)" | grep 'not found'
 # alternative: sudo apt install blender   (older build, headless-fine)
 # AVOID `snap install blender` on WSL: snapd is flaky under WSL — the snap can report "installed" yet fail to mount,
 #   so `blender` errors with `cannot find installed snap "blender" ... missing file .../meta/snap.yaml`.
@@ -385,6 +390,11 @@ success, or failing loud with Blender's own error if it can't load. Once install
   the snap "installed" but snapd never mounted it (snapd is unreliable on WSL). Remove it and switch to the tarball:
   `sudo snap remove blender`, then install the blender.org tarball (see "Blender on WSL"). This is a snap/WSL issue,
   not OpenWrath.
+- **`blender: error while loading shared libraries: libSM.so.6` (or another `lib*.so`)** — the tarball Blender runs but
+  a minimal WSL Ubuntu is missing the X11/GL libs it links (needed even for `--background`). Install them:
+  `sudo apt-get install -y libsm6 libxext6 libxrender1 libxfixes3 libxxf86vm1 libxi6 libxkbcommon0 libgl1 libglu1-mesa
+  libglib2.0-0`. If another lib is still reported missing, `ldd "$(command -v blender)" | grep 'not found'` lists every
+  gap (each `libFoo.so.N` → an apt `libfoo` package).
 - **`--all` is slow** — it sweeps every UI/apt stream; stick to the default scope or `--stream` for a quick look.
 - **`init` seems to hang on "bring-your-own"** — an older build crawled `/mnt/c` over the slow WSL mount. Fixed:
   `git pull` + rebuild (step 2). You can also just skip `init` — run `fetch-sdk` + `extract-manifests` directly.
