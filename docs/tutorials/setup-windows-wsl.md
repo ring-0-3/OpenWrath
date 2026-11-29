@@ -112,9 +112,15 @@ pure-stdlib path and **no Blender**. Install it only if you want PNGs of the com
 Blender add-on:
 
 ```bash
-sudo snap install blender --classic     # recommended on WSL — see "Blender on WSL" below for why --classic matters
-# or: download the blender.org tarball and put its `blender` on PATH
-# or: sudo apt install blender           # older, but fine for headless use
+# RECOMMENDED on WSL: the blender.org tarball (no snapd/systemd — the reliable route on WSL).
+cd ~
+wget https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz   # match the current version at blender.org/download
+tar -xf blender-5.3.0-linux-x64.tar.xz
+echo 'export PATH="$HOME/blender-5.3.0-linux-x64:$PATH"' >> ~/.bashrc && source ~/.bashrc
+blender --version          # must print the version with NO snap/error before you install the add-on
+# alternative: sudo apt install blender   (older build, but fine for headless use)
+# AVOID `snap install blender` on WSL: snapd is flaky under WSL — the snap can report "installed" yet fail to mount,
+#   so `blender` errors with `cannot find installed snap "blender" ... missing file .../meta/snap.yaml`.
 ```
 
 Then install the OpenWrath add-on with **one command** (no "launch Blender once" first — it asks Blender where its
@@ -300,9 +306,15 @@ Blender powers two things on WSL: the **DXT/BC → PNG** decode the gallery uses
 **Install** (any one):
 
 ```bash
-sudo snap install blender --classic     # recommended — note: --classic matters (see below)
-# or: download the blender.org tarball, extract it, and put its `blender` on PATH
-# or: sudo apt install blender           # older build, but fine for headless use
+# RECOMMENDED on WSL: the blender.org tarball — no snapd/systemd, the reliable route on WSL.
+cd ~
+wget https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz   # match the current version at blender.org/download
+tar -xf blender-5.3.0-linux-x64.tar.xz
+echo 'export PATH="$HOME/blender-5.3.0-linux-x64:$PATH"' >> ~/.bashrc && source ~/.bashrc
+blender --version          # confirm it RUNS before installing the add-on
+# alternative: sudo apt install blender   (older build, headless-fine)
+# AVOID `snap install blender` on WSL: snapd is flaky under WSL — the snap can report "installed" yet fail to mount,
+#   so `blender` errors with `cannot find installed snap "blender" ... missing file .../meta/snap.yaml`.
 ```
 
 **Install the add-on — one command, no "launch Blender once" first:**
@@ -317,7 +329,8 @@ then **verifies it actually imports + enables in a headless Blender** — printi
 success, or failing loud with Blender's own error if it can't load. Once installed it is auto-enabled; just use
 **File > Import > OpenWrath Model (.xml)**.
 
-> **Why `--classic` for snap:** a snap installed *classic* has full filesystem access, so the add-on symlink into the
+> **If you do use snap anyway (not recommended on WSL — see Install above): why `--classic`.** A snap installed
+> *classic* has full filesystem access, so the add-on symlink into the
 > snap's config (pointing back at the repo) is readable — you keep **live edits** (edit the add-on, restart Blender,
 > changes are picked up). A *strict* snap (or flatpak) is sandboxed and can't read the repo outside its sandbox; in
 > that case `openwrath blender install` detects the confined add-ons dir, sees the symlink fail the headless load
@@ -365,6 +378,13 @@ success, or failing loud with Blender's own error if it can't load. Once install
   "Blender on WSL" for why `--classic` matters.)
 - **`openwrath blender install` says 'blender' is not on PATH** — install Blender (above) so the command can ask it
   for its add-ons dir; without Blender it falls back to `~/.config/blender/<ver>` only if that already exists.
+- **`openwrath blender install` says "could not get Blender's add-ons dir from the binary"** — `blender` is on PATH
+  but won't actually run (the command tried to ask it and got nothing back). Check `blender --version` directly. On
+  WSL this is almost always a **broken snap Blender** (next entry) — use the tarball instead.
+- **`blender` errors `cannot find installed snap "blender" ... missing file /snap/blender/<rev>/meta/snap.yaml`** —
+  the snap "installed" but snapd never mounted it (snapd is unreliable on WSL). Remove it and switch to the tarball:
+  `sudo snap remove blender`, then install the blender.org tarball (see "Blender on WSL"). This is a snap/WSL issue,
+  not OpenWrath.
 - **`--all` is slow** — it sweeps every UI/apt stream; stick to the default scope or `--stream` for a quick look.
 - **`init` seems to hang on "bring-your-own"** — an older build crawled `/mnt/c` over the slow WSL mount. Fixed:
   `git pull` + rebuild (step 2). You can also just skip `init` — run `fetch-sdk` + `extract-manifests` directly.
