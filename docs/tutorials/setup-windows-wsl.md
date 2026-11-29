@@ -20,9 +20,16 @@ command (`explorer.exe .`). That's the only Windows↔Linux crossing in the norm
 | Thing | You have / get it from | Needed for |
 |---|---|---|
 | **Kane's Wrath** (installed on Windows) | your own copy | reading the streams |
-| **KW Mod SDK schemas** (`CnC3Types.xsd` + its `xsd/` includes) | your own licensed **Kane's Wrath Mod SDK** | the decoder walks records by schema — **required** |
+| **KW Mod SDK schemas** (`CnC3Types.xsd` + its `xsd/` includes) | the **Kane's Wrath Mod SDK** (see below) | the decoder walks records by schema — **required** |
 
-The base-stream manifests and (optional) StringHashes are **generated for you** by the CLI from the two inputs above
+**Where to get the KW Mod SDK.** It's EA's **official, free** modding SDK for *C&C 3: Kane's Wrath* (it was released
+for free; it is not game content). EA no longer hosts it, so get it from a community mirror — search **"Kane's Wrath
+Mod SDK"** on **ModDB** (moddb.com) or the C&C community sites (CNCNZ.com, CNC Labs). The download is usually an
+installer/zip named like *"Kane's Wrath Mod SDK"* (sometimes bundled with the World Builder). Install/unzip it on the
+Windows side (e.g. `C:\kw-mod-sdk`); step 4 copies its `xsd` tree into the repo. *(I can't guarantee any single
+mirror link is live — pick a current ModDB mirror.)*
+
+The base-stream manifests and (optional) StringHashes are **generated for you** by the CLI from the inputs above
 (steps 5c/5d) — you don't hand-extract them.
 
 ---
@@ -45,18 +52,36 @@ your Linux username/password. Everything from here on is in that Ubuntu terminal
 
 ## 1. Install the toolchain prerequisites (in the Ubuntu terminal)
 
+**a. git + Python (3.11 or newer is required** — the `openwrath` CLI uses `tomllib`; the current `wsl --install`
+Ubuntu ships Python 3.12, which is fine):
 ```bash
 sudo apt-get update
-sudo apt-get install -y git python3 dotnet-sdk-8.0
+sudo apt-get install -y git python3
+python3 --version        # must be 3.11+
 ```
 
-- **.NET SDK 8.0+** builds the compiler/decompiler. If your Ubuntu's feed doesn't carry `dotnet-sdk-8.0`, install it
-  from Microsoft's package feed or the official `dotnet-install.sh` — any `dotnet --version` ≥ 8 is fine.
-- **Blender is OPTIONAL** — only needed to turn *compressed* (DXT/BC) textures into PNGs. The **menu / UI art is
-  uncompressed**, so the gallery converts it with a pure-stdlib path and **no Blender**. Install it (`sudo apt-get
-  install -y blender`, or newer from blender.org) only if you also want PNGs of the compressed in-game textures.
+**b. .NET SDK 8.** Your Ubuntu's feed may not carry `dotnet-sdk-8.0` (newer Ubuntus offer .NET 10 instead). The
+reliable, version-pinned way is Microsoft's official install script — it matches OpenWrath's target (`net8.0`):
+```bash
+wget https://dot.net/v1/dotnet-install.sh -O /tmp/dotnet-install.sh
+bash /tmp/dotnet-install.sh --channel 8.0
+echo 'export PATH="$HOME/.dotnet:$PATH"' >> ~/.bashrc && source ~/.bashrc
+```
+> If `sudo apt-get install -y dotnet-sdk-8.0` *does* work on your Ubuntu, that's fine too and pulls ICU automatically
+> (skip step c). A newer SDK (e.g. the `dotnet-sdk` snap, ≈.NET 10) also works if you add
+> `export DOTNET_ROLL_FORWARD=LatestMajor` — but the script route above is the least surprising.
 
-Check: `dotnet --version` prints 8.x or newer.
+**c. ICU (required for the script-installed .NET).** The install script only drops binaries — it does **not** pull
+system dependencies — so a minimal WSL Ubuntu is missing ICU (the Unicode library .NET needs). Without it you get
+*"Couldn't find a valid ICU package installed on the system."* Install it:
+```bash
+sudo apt-get install -y libicu-dev
+dotnet --version         # should now print 8.x cleanly
+```
+
+**d. Blender is OPTIONAL** — only needed to turn *compressed* (DXT/BC) textures into PNGs. The **menu / UI art is
+uncompressed**, so the gallery converts it with a pure-stdlib path and **no Blender**. Install it (`sudo snap install
+blender --classic`, or from blender.org) only if you also want PNGs of the compressed in-game textures.
 
 ---
 
@@ -66,15 +91,17 @@ Check: `dotnet --version` prints 8.x or newer.
 
 ```bash
 cd ~
-git clone <the OpenWrath repo URL> cnc-kw-bab
+git clone https://github.com/ring-0-3/OpenWrath.git cnc-kw-bab
 cd cnc-kw-bab/source
 dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64
 ```
 
-`-p:Platform=x64` matters (it enables the unsafe-code build). Outputs land in `Debug/`.
+`-p:Platform=x64` matters (it enables the unsafe-code build). Outputs land in `Debug/`. (If the repo is private,
+you'll need access / to authenticate to GitHub first.)
 
-> Newer .NET installed than the target? Prefix with
-> `export DOTNET_ROLL_FORWARD=LatestMajor DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1` and rebuild.
+> Using a .NET newer than 8 (the snap route)? Prefix the build with
+> `export DOTNET_ROLL_FORWARD=LatestMajor DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1` and rebuild. With the
+> script-installed .NET 8 (step 1b) you don't need this.
 
 ---
 
@@ -100,9 +127,18 @@ Your Windows `C:` drive is `/mnt/c` inside WSL. Locate the two inputs:
   ```bash
   ls "/mnt/c/Program Files (x86)/"*/**/CNC3EP1.exe 2>/dev/null
   ```
-- **Mod SDK schemas** — copy the SDK's `xsd` tree into the repo at `schemas/kw/xsd/` (so `schemas/kw/xsd/CnC3Types.xsd`
-  exists), **or** note the full path to your `CnC3Types.xsd` to set as the `schema` config value below. (The SDK can
-  stay on the Windows side under `/mnt/c/...`.)
+- **Mod SDK schemas** — after installing/unzipping the Mod SDK on Windows (e.g. `C:\kw-mod-sdk`), copy its `xsd` tree
+  into the repo so `schemas/kw/xsd/CnC3Types.xsd` exists:
+  ```bash
+  mkdir -p ~/cnc-kw-bab/schemas/kw/xsd
+  # 1. find the schema in your unzipped SDK:
+  find /mnt/c/kw-mod-sdk -iname CnC3Types.xsd 2>/dev/null
+  # 2. copy the WHOLE folder that contains it (adjust <path-to> to what the find printed):
+  cp -r "/mnt/c/kw-mod-sdk/<path-to>/xsd/." ~/cnc-kw-bab/schemas/kw/xsd/
+  ls ~/cnc-kw-bab/schemas/kw/xsd/CnC3Types.xsd    # must exist
+  ```
+  (Alternatively leave the SDK on the Windows side and just set the `schema` config value in step 5 to the full
+  `/mnt/c/...CnC3Types.xsd` path.)
 
 ---
 
@@ -186,6 +222,13 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
 - **`show` says `game_install` MISSING** — the `/mnt/c/...` path is wrong or quoted badly; paths with spaces need
   quotes. Confirm with `ls "<path>/CNC3EP1.exe"`.
 - **`schema` MISSING** — you haven't placed the Mod SDK `CnC3Types.xsd` (step 4); OpenWrath can't decode without it.
+- **`Couldn't find a valid ICU package installed on the system`** (when running `dotnet`) — the script-installed
+  .NET didn't pull system deps; install ICU: `sudo apt-get install -y libicu-dev` (step 1c). As a last-resort
+  fallback without ICU: `export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` — but `libicu-dev` is the proper fix.
+- **`dotnet: command not found` after the script install** — `~/.dotnet` isn't on PATH; re-run step 1b's
+  `export`/`source` (or restart the terminal).
+- **`python3` is older than 3.11** — the CLI needs `tomllib` (3.11+); use the current `wsl --install` Ubuntu (ships
+  3.12), or install a newer Python.
 - **Build errors about unsafe code** — you dropped `-p:Platform=x64`; rebuild with it.
 - **A gallery tile has no PNG, only a `.dds`** — that texture is compressed and Blender wasn't found; the `.dds` is
   still the byte-exact asset (open it directly), or install Blender for the preview.
