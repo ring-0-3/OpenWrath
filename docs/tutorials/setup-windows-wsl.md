@@ -55,19 +55,25 @@ The base-stream manifests and (optional) StringHashes are **generated for you** 
 
 ---
 
-## 0. Install WSL (the only Windows-side step)
+## 0. Install WSL + Ubuntu (the only Windows-side step)
 
-In **Windows PowerShell as Administrator**:
+In **Windows PowerShell as Administrator**, install WSL **with the Ubuntu distro named explicitly**:
 
 ```powershell
-wsl --install
+wsl --install -d Ubuntu
 ```
 
-This installs WSL2 + Ubuntu by default. **Reboot** when it asks, then open **Ubuntu** from the Start menu and create
-your Linux username/password. Everything from here on is in that Ubuntu terminal.
+**Reboot** when it asks, then open **Ubuntu** from the Start menu and create your Linux username/password. Everything
+from here on is in that Ubuntu terminal.
 
-> On older Windows, if `wsl --install` isn't recognized, update Windows (10 version 2004+ / 11) or follow Microsoft's
-> "manual install" steps, then re-run it.
+> **Why `-d Ubuntu` and not just `wsl --install`?** Plain `wsl --install` auto-installs Ubuntu **only if WSL isn't
+> already present**. If your machine already has WSL (common on Windows 11), `wsl --install` just prints the help text
+> and installs **no distro** — which is how you end up with WSL but no Ubuntu. `-d Ubuntu` installs it explicitly
+> either way. To list the available distros: `wsl --list --online` (`wsl -l -o`). If the download hangs at 0.0%, use
+> `wsl --install --web-download -d Ubuntu`.
+>
+> On older Windows, if `wsl` isn't recognized at all, update Windows (10 version 2004+ / 11) first. Afterward confirm
+> with `wsl -l -v` — it should list **Ubuntu**, VERSION **2**.
 
 ---
 
@@ -100,9 +106,27 @@ sudo apt-get install -y libicu-dev
 dotnet --version         # should now print 8.x cleanly
 ```
 
-**d. Blender is OPTIONAL** — only needed to turn *compressed* (DXT/BC) textures into PNGs. The **menu / UI art is
-uncompressed**, so the gallery converts it with a pure-stdlib path and **no Blender**. Install it (`sudo snap install
-blender --classic`, or from blender.org) only if you also want PNGs of the compressed in-game textures.
+**d. Blender is OPTIONAL** — only needed to turn *compressed* (DXT/BC) textures into PNGs, and for the model
+viewer / mesh+texture editing add-on. The **menu / UI art is uncompressed**, so the gallery converts it with a
+pure-stdlib path and **no Blender**. Install it only if you want PNGs of the compressed in-game textures *or* the
+Blender add-on:
+
+```bash
+sudo snap install blender --classic     # recommended on WSL — see "Blender on WSL" below for why --classic matters
+# or: download the blender.org tarball and put its `blender` on PATH
+# or: sudo apt install blender           # older, but fine for headless use
+```
+
+Then install the OpenWrath add-on with **one command** (no "launch Blender once" first — it asks Blender where its
+add-ons dir is, creates it, installs, and verifies the add-on loads):
+
+```bash
+openwrath blender install
+# -> installed: .../scripts/addons/openwrath_import -> <repo>/blender/openwrath_import (symlink)
+# -> verified: add-on imports + enables in headless Blender (OWADDON_OK).
+```
+
+See the **"Blender on WSL"** section below for the headless-vs-GUI details.
 
 ---
 
@@ -268,6 +292,52 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
 
 ---
 
+## Blender on WSL
+
+Blender powers two things on WSL: the **DXT/BC → PNG** decode the gallery uses for compressed textures, and the
+**OpenWrath model add-on** (import/export models, the viewer, the mesh/texture edit → in-game loop).
+
+**Install** (any one):
+
+```bash
+sudo snap install blender --classic     # recommended — note: --classic matters (see below)
+# or: download the blender.org tarball, extract it, and put its `blender` on PATH
+# or: sudo apt install blender           # older build, but fine for headless use
+```
+
+**Install the add-on — one command, no "launch Blender once" first:**
+
+```bash
+openwrath blender install
+```
+
+This resolves Blender's own add-ons dir by **asking the `blender` binary** (so it is correct for snap / flatpak /
+tarball / apt and any Blender version, and it creates the dir if it doesn't exist yet), symlinks the add-on in, and
+then **verifies it actually imports + enables in a headless Blender** — printing `verified: ... (OWADDON_OK)` on
+success, or failing loud with Blender's own error if it can't load. Once installed it is auto-enabled; just use
+**File > Import > OpenWrath Model (.xml)**.
+
+> **Why `--classic` for snap:** a snap installed *classic* has full filesystem access, so the add-on symlink into the
+> snap's config (pointing back at the repo) is readable — you keep **live edits** (edit the add-on, restart Blender,
+> changes are picked up). A *strict* snap (or flatpak) is sandboxed and can't read the repo outside its sandbox; in
+> that case `openwrath blender install` detects the confined add-ons dir, sees the symlink fail the headless load
+> check, and **copies** the add-on into the sandbox instead (no live edits — re-run `openwrath blender install` after
+> editing the add-on to refresh the copy).
+
+**Headless vs GUI on WSL — the honest split:**
+
+- **Headless** (`blender --background`, no display needed). This covers the gallery's compressed-texture DXT→PNG
+  decode, the `openwrath blender install` load check, and all the model/mesh gates. **Works on any WSL**, including a
+  terminal-only setup, and is verified here.
+- **Interactive GUI** (the actual Blender window — the model viewer, hands-on mesh/texture editing) needs **WSLg**,
+  the Linux-GUI layer built into **Windows 11** and recent **Windows 10** builds, where GUI Linux apps "just work"
+  (older Windows needs a third-party X server). Whether the Blender window opens is a property of *your Windows*, not
+  of OpenWrath — this guide can't verify it for you. If `blender` launches a window, you're set; if it errors about a
+  display/X connection, your Windows lacks WSLg (update Windows, or install an X server). The headless paths above do
+  **not** need any of this.
+
+---
+
 ## Troubleshooting
 
 - **`openwrath: command not found`** — `~/.local/bin` isn't on PATH; re-run step 3's `export`/`source` (or restart the
@@ -289,6 +359,12 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
 - **Build errors about unsafe code** — you dropped `-p:Platform=x64`; rebuild with it.
 - **A gallery tile has no PNG, only a `.dds`** — that texture is compressed and Blender wasn't found; the `.dds` is
   still the byte-exact asset (open it directly), or install Blender for the preview.
+- **`openwrath blender install` fails "the add-on did NOT load in headless Blender"** — a strict-confined Blender
+  (snap strict / flatpak) that can't read the symlinked repo *and* couldn't be served by the copy fallback. Install
+  the **classic** snap (`sudo snap install blender --classic`) or the blender.org tarball, then re-run. (See
+  "Blender on WSL" for why `--classic` matters.)
+- **`openwrath blender install` says 'blender' is not on PATH** — install Blender (above) so the command can ask it
+  for its add-ons dir; without Blender it falls back to `~/.config/blender/<ver>` only if that already exists.
 - **`--all` is slow** — it sweeps every UI/apt stream; stick to the default scope or `--stream` for a quick look.
 - **`init` seems to hang on "bring-your-own"** — an older build crawled `/mnt/c` over the slow WSL mount. Fixed:
   `git pull` + rebuild (step 2). You can also just skip `init` — run `fetch-sdk` + `extract-manifests` directly.

@@ -3499,8 +3499,43 @@ def _import_addon_cli(cfg: dict):
     return bcli, wx
 
 
-def _blender_addons_dir() -> Path | None:
-    """Highest-version Blender user addons dir (~/.config/blender/<ver>/scripts/addons)."""
+def _run_blender_expr(blender: str, expr: str):
+    """Run `blender --background --python-expr <expr>` and capture its output. This is the SHARED
+    headless Blender-query shape — the same 'run blender --background, parse stdout markers' pattern
+    `_blender_png_batch` (gallery) and the Blender gates use (invariant 3: one invocation shape, no
+    forked runner). Returns the CompletedProcess, or None if Blender failed to launch at all."""
+    import subprocess
+    try:
+        return subprocess.run([blender, "--background", "--python-expr", expr],
+                              capture_output=True, text=True)
+    except Exception:
+        return None
+
+
+def _ask_blender_addons_dir(blender: str) -> Path | None:
+    """Ask the REAL `blender` binary for its own user add-ons dir. This is install-method-agnostic:
+    it returns the confinement-correct path for snap / flatpak / tarball / apt and ANY version, and
+    `create=True` makes the dir if it does not exist yet (fixes the 'launch Blender once' gap). The
+    banner Blender prints is ignored — we key off the OWADDONS= marker. Returns None if the query
+    yields no usable path (caller then falls back to the no-Blender glob)."""
+    proc = _run_blender_expr(
+        blender,
+        "import bpy; print('OWADDONS=' + "
+        "bpy.utils.user_resource('SCRIPTS', path='addons', create=True))")
+    if proc is None:
+        return None
+    for ln in (proc.stdout or "").splitlines():
+        if ln.startswith("OWADDONS="):
+            p = ln[len("OWADDONS="):].strip()
+            if p:
+                return Path(p)
+    return None
+
+
+def _blender_addons_dir_glob() -> Path | None:
+    """FALLBACK ONLY (no `blender` on PATH to ask directly): highest-version Blender user addons dir
+    (~/.config/blender/<ver>/scripts/addons). Kept so a box without Blender still gets a sensible
+    target/message; the ask-Blender path above is the authority everywhere Blender is installed."""
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "blender"
     if not base.exists():
         return None
@@ -3513,29 +3548,132 @@ def _blender_addons_dir() -> Path | None:
     return (vers[-1] / "scripts" / "addons") if vers else None
 
 
+def _is_confined_addons_dir(addons: Path) -> bool:
+    """True when the add-ons dir lives inside a snap/flatpak sandbox root (~/snap/... or
+    ~/.var/app/...). A symlink out of such a dir to the repo works under a *classic* snap (full FS
+    access) but DANGLES for a *strict* snap/flatpak that can't read outside its sandbox — so if the
+    post-install headless load fails for a confined target, we copy the add-on in instead."""
+    home = Path.home()
+    try:
+        ap = addons.resolve()
+    except Exception:
+        ap = addons
+    for root in (home / "snap", home / ".var" / "app"):
+        try:
+            ap.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _addon_is_ours(link: Path, src: Path) -> bool:
+    """Is the entry at `link` an OpenWrath add-on install we may replace? True for our symlink
+    (resolves to src) or a real copy carrying the add-on's exact package signature — so re-running
+    install is idempotent and self-correcting, while a foreign dir is still refused."""
+    if link.is_symlink():
+        try:
+            return link.resolve() == src.resolve()
+        except Exception:
+            return False
+    if link.is_dir():
+        return all((link / f).is_file()
+                   for f in ("__init__.py", "cli.py", "w3x_xml.py", "scene_builder.py"))
+    return False
+
+
+def _place_addon(src: Path, link: Path, *, copy: bool) -> None:
+    """Install the add-on at `link`: a symlink to the repo (copy=False, preferred — live edits) or a
+    real copy (copy=True, only where snap/flatpak confinement forces it). Clears any prior OpenWrath
+    install first so symlink<->copy switches cleanly; a copy is always refreshed from source."""
+    import shutil
+    if link.is_symlink() or link.exists():
+        if link.is_symlink() or link.is_file():
+            link.unlink()
+        else:
+            shutil.rmtree(link)
+    if copy:
+        shutil.copytree(src, link, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    else:
+        link.symlink_to(src, target_is_directory=True)
+
+
+def _verify_addon_loads(blender: str):
+    """Headless check that the installed add-on IMPORTS and ENABLES — the decidable post-install
+    gate. Runs Blender and looks for the OWADDON_OK marker; returns (ok, combined_output)."""
+    proc = _run_blender_expr(
+        blender,
+        "import addon_utils; addon_utils.enable('openwrath_import'); "
+        "import openwrath_import; print('OWADDON_OK')")
+    if proc is None:
+        return False, "(Blender failed to launch)"
+    out = (proc.stdout or "") + (proc.stderr or "")
+    return ("OWADDON_OK" in out), out
+
+
 def cmd_blender_install(_args) -> int:
-    """Symlink the add-on into Blender's addons dir (kills the hand-built / dangling-symlink error)."""
+    """Install the add-on into Blender's real add-ons dir (resolved by ASKING the binary, so snap/
+    flatpak/tarball/apt all work), then VERIFY it loads headless. Kills the 'launch Blender once' /
+    dangling-symlink / wrong-config-path errors; fails loud if the add-on won't load."""
+    import shutil
     cfg = read_config()
     (ow,) = _need(cfg, "openwrath")
     src = Path(ow) / "blender" / "openwrath_import"
     if not src.is_dir():
         sys.exit(f"error: add-on source not found at {src}")
-    addons = _blender_addons_dir()
+    blender = shutil.which("blender")
+    # Resolve the add-ons dir by asking the real binary (install-method-agnostic); glob is the
+    # no-Blender fallback only.
+    addons = _ask_blender_addons_dir(blender) if blender else None
     if addons is None:
-        sys.exit("error: no Blender user config found (~/.config/blender/<ver>). "
-                 "Launch Blender once, then re-run.")
+        addons = _blender_addons_dir_glob()
+    if addons is None:
+        if blender:
+            sys.exit("error: could not get Blender's add-ons dir from the binary. Try:\n"
+                     "  blender --background --python-expr \"import bpy; "
+                     "print(bpy.utils.user_resource('SCRIPTS', path='addons', create=True))\"")
+        sys.exit("error: 'blender' is not on PATH and no ~/.config/blender/<ver> exists.\n"
+                 "  Install Blender (snap install blender --classic | the blender.org tarball | "
+                 "apt install blender), then re-run `openwrath blender install`.")
     addons.mkdir(parents=True, exist_ok=True)
     link = addons / "openwrath_import"
-    if link.is_symlink() or link.exists():
-        if link.is_symlink() and link.resolve() == src.resolve():
-            print(f"already installed: {link} -> {src}")
-        else:
-            sys.exit(f"error: {link} already exists and is not our symlink. Remove it and re-run.")
-    else:
-        link.symlink_to(src, target_is_directory=True)
-        print(f"installed: {link} -> {src}")
-    print("\nnow enable it: Blender > Edit > Preferences > Add-ons > search 'OpenWrath' > tick it.")
-    print("then: File > Import > OpenWrath Model (.xml)")
+    confined = _is_confined_addons_dir(addons)
+
+    if (link.is_symlink() or link.exists()) and not _addon_is_ours(link, src):
+        sys.exit(f"error: {link} already exists and is not an OpenWrath add-on. "
+                 "Remove it and re-run.")
+
+    # Prefer a symlink (live edits). Install, then let the headless load check decide: under a
+    # strict snap/flatpak the symlink dangles, so on failure we copy the add-on in and re-verify.
+    _place_addon(src, link, copy=False)
+    print(f"installed: {link} -> {src} (symlink)")
+
+    if not blender:
+        print("\nnote: 'blender' not on PATH — skipped the headless load check. Install Blender, "
+              "then re-run `openwrath blender install` to verify it loads.")
+        print("then enable it: Blender > Edit > Preferences > Add-ons > 'OpenWrath' > tick it, "
+              "or it is auto-verified on the next install run.")
+        print("then: File > Import > OpenWrath Model (.xml)")
+        return 0
+
+    ok, out = _verify_addon_loads(blender)
+    if not ok and confined:
+        print("  symlink not readable by this (snap/flatpak-confined) Blender — "
+              "copying the add-on into the sandbox instead (no live edits) ...")
+        _place_addon(src, link, copy=True)
+        print(f"installed: {link} (copy — re-run after editing the add-on to refresh)")
+        ok, out = _verify_addon_loads(blender)
+
+    if not ok:
+        tail = "\n".join((out or "").splitlines()[-15:])
+        sys.exit("error: the add-on did NOT load in headless Blender after install. "
+                 "This usually means a confined (snap strict / flatpak) Blender that cannot read "
+                 "the symlink target — install the classic snap (snap install blender --classic) "
+                 "or the blender.org tarball, then re-run.\n--- Blender output (tail) ---\n" + tail)
+
+    print("verified: add-on imports + enables in headless Blender (OWADDON_OK).")
+    print("\nuse it: File > Import > OpenWrath Model (.xml)  (enabled automatically; no manual tick "
+          "needed)")
     return 0
 
 

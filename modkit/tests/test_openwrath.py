@@ -1933,6 +1933,122 @@ def test_fetch_sdk_with_xml_green_places_warns_and_sets_both_keys():
         sb.close()
 
 
+# --- blender-install: install-method-agnostic add-on dir resolution ----------------------
+# These mock shutil.which / subprocess.run so no real Blender runs (CI-safe). They assert the
+# three behaviors the WSL fix turns on: (1) the add-ons dir is asked of the `blender` binary and
+# parsed, (2) with no Blender we fall back to the ~/.config glob, (3) a snap/flatpak-confined
+# target whose symlink fails the headless load check is re-installed as a copy.
+class _FakeProc:
+    def __init__(self, stdout="", stderr=""):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, 0
+
+
+def _patch_blender(addons_path, *, have_blender=True, verify_results=None):
+    """Patch shutil.which + subprocess.run to simulate a Blender that reports `addons_path` as its
+    add-ons dir and returns `verify_results` (a list of bools, popped per headless load check;
+    default: always OK). Returns (restore_fn, calls_dict)."""
+    import shutil as _sh, subprocess as _sp
+    saved = (_sh.which, _sp.run)
+    calls = {"ask": 0, "verify": 0}
+    pending = list(verify_results or [])
+
+    def fake_which(name):
+        return "/usr/bin/blender" if (have_blender and name == "blender") else None
+
+    def fake_run(cmd, *a, **k):
+        expr = cmd[-1]
+        if "OWADDONS" in expr:
+            calls["ask"] += 1
+            return _FakeProc(stdout=f"Blender 5.2.0\nRead prefs\nOWADDONS={addons_path}\n")
+        calls["verify"] += 1
+        ok = pending.pop(0) if pending else True
+        return _FakeProc(stdout=("OWADDON_OK\n" if ok else "Traceback: no module\n"))
+
+    _sh.which, _sp.run = fake_which, fake_run
+
+    def restore():
+        _sh.which, _sp.run = saved
+    return restore, calls
+
+
+def test_blender_install_asks_blender_for_the_addons_dir():
+    """With Blender on PATH the target add-ons dir is RESOLVED BY ASKING THE BINARY (not the
+    ~/.config glob), the add-on is symlinked there, and the headless load check runs — this is the
+    install-method-agnostic path that fixes snap/flatpak/tarball/not-yet-created."""
+    sb = Sandbox()
+    repo = OPENWRATH.parent.parent
+    saved_cfg = ow.read_config
+    ow.read_config = lambda: {"openwrath": str(repo)}
+    addons = sb.home / "some" / "blender" / "addons"   # an arbitrary binary-reported path
+    restore, calls = _patch_blender(addons)
+    try:
+        with _muted():
+            rc = ow.cmd_blender_install(argparse.Namespace())
+        link = addons / "openwrath_import"
+        assert rc == 0
+        assert calls["ask"] == 1, "must ask the binary for its add-ons dir"
+        assert calls["verify"] >= 1, "must verify the add-on loads headless"
+        assert link.is_symlink() and link.resolve() == (repo / "blender" / "openwrath_import"), \
+            "symlink the repo add-on into the asked dir (live edits)"
+    finally:
+        restore()
+        ow.read_config = saved_cfg
+        sb.close()
+
+
+def test_blender_install_falls_back_to_glob_without_blender():
+    """No `blender` on PATH -> fall back to the ~/.config/blender/<ver>/scripts/addons glob and
+    install there, skipping (not failing) the headless load check with a clear note."""
+    sb = Sandbox()
+    repo = OPENWRATH.parent.parent
+    saved_cfg = ow.read_config
+    ow.read_config = lambda: {"openwrath": str(repo)}
+    # Sandbox points XDG_CONFIG_HOME at tmp/config; create a versioned Blender config there.
+    glob_base = Path(os.environ["XDG_CONFIG_HOME"]) / "blender" / "5.2"
+    glob_base.mkdir(parents=True)
+    restore, calls = _patch_blender(sb.home / "unused", have_blender=False)
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ow.cmd_blender_install(argparse.Namespace())
+        out = buf.getvalue()
+        link = glob_base / "scripts" / "addons" / "openwrath_import"
+        assert rc == 0
+        assert calls["ask"] == 0 and calls["verify"] == 0, "no Blender -> never shells out"
+        assert link.is_symlink(), "install into the glob fallback dir"
+        assert "not on PATH" in out, "honest note that the load check was skipped"
+    finally:
+        restore()
+        ow.read_config = saved_cfg
+        sb.close()
+
+
+def test_blender_install_copies_for_strict_snap_confinement():
+    """A snap/flatpak-confined add-ons dir whose SYMLINK fails the headless load check (strict
+    confinement can't read the repo outside the sandbox) must be re-installed as a COPY and
+    re-verified — not left broken."""
+    sb = Sandbox()
+    repo = OPENWRATH.parent.parent
+    saved_cfg = ow.read_config
+    ow.read_config = lambda: {"openwrath": str(repo)}
+    # A target under ~/snap/... => _is_confined_addons_dir is True. First verify (symlink) FAILS,
+    # second verify (copy) succeeds.
+    addons = sb.home / "snap" / "blender" / "123" / ".config" / "blender" / "5.2" / "scripts" / "addons"
+    restore, calls = _patch_blender(addons, verify_results=[False, True])
+    try:
+        with _muted():
+            rc = ow.cmd_blender_install(argparse.Namespace())
+        link = addons / "openwrath_import"
+        assert rc == 0
+        assert calls["verify"] == 2, "verify symlink, then verify the copy fallback"
+        assert not link.is_symlink() and link.is_dir(), "confined target -> real copy, not a symlink"
+        assert (link / "__init__.py").is_file(), "the copy carries the add-on package"
+    finally:
+        restore()
+        ow.read_config = saved_cfg
+        sb.close()
+
+
 # --- runner (used when pytest is absent) -------------------------------------------------
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
