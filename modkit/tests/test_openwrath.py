@@ -784,6 +784,131 @@ def test_insert_drift_guard():
     assert ow._insert_drift_guard([af(0xAAAA, 0xDEAD)], Path(mf), True) == {0xAAAA: 0x1111}
 
 
+def _write_asset(dirpath: Path, tid, iid, th, ih, *, name=None, body=b"\x00" * 8):
+    """Write a minimal per-asset `.asset` file: 32B header (TypeId,Inst,TypeHash,InstHash,
+    InstDataSize,ReloSize,ImpSize,Zero) + body. Mirrors what BAB emits + what splice_asset reads.
+    `name` overrides the filename so a test can simulate a divergent (e.g. uppercase-hex) filename."""
+    dirpath.mkdir(parents=True, exist_ok=True)
+    hdr = struct.pack("<8I", tid & 0xffffffff, iid & 0xffffffff, th & 0xffffffff, ih & 0xffffffff,
+                      len(body), 0, 0, 0)
+    fn = name or f"{tid:08x}.{th:08x}.{iid:08x}.{ih:08x}.asset"
+    (dirpath / fn).write_bytes(hdr + body)
+    return dirpath / fn
+
+
+def _fake_named_manifest(path, rows):
+    """A v5 linked manifest carrying names, enough for parse_manifest. rows = [(tid,iid,th,ih,name)].
+    Layout parse_manifest expects: 48B header + N*44 entries + arsz + rmsz + AssetNameBuf; each entry's
+    NameOffset@+24 indexes into AssetNameBuf (arsz=rmsz=0 here, so name_base = 48 + N*44)."""
+    n = len(rows)
+    namebuf = bytearray()
+    noffs = []
+    for *_ids, nm in rows:
+        noffs.append(len(namebuf))
+        namebuf += nm.encode("latin1") + b"\x00"
+    h = [0] * 11
+    h[2] = n
+    h[9] = len(namebuf)                                    # AssetNameBufSize (ansz)
+    out = bytearray(b"\x00\x01\x05\x00") + struct.pack("<11I", *h)
+    for (tid, iid, th, ih, _nm), noff in zip(rows, noffs):
+        e = bytearray(44)
+        struct.pack_into("<4I", e, 0, tid & 0xffffffff, iid & 0xffffffff, th & 0xffffffff, ih & 0xffffffff)
+        struct.pack_into("<i", e, 24, noff)
+        out += e
+    out += namebuf                                          # arsz=rmsz=0 -> name_base = 48 + n*44
+    Path(path).write_bytes(bytes(out))
+    return path
+
+
+def test_find_compiled_asset_header_authoritative():
+    """build-local/bake locate the override's `.asset` by its 32B HEADER identity, not
+    its filename — so a divergent filename (uppercase hex on a case-sensitive FS, a different BAB
+    build) still resolves to the CORRECT bytes, and an inheritFrom-self override (two files per
+    (tid,iid), base + override differing only in InstanceHash) picks the one the manifest names."""
+    d = Path(tempfile.mkdtemp(prefix="ow-afind-"))
+    TID, TH, IID = 0x94d4d96e, 0x90aeab74, 0x626b33cd
+    OV, BASE = 0xaa048733, 0x761ca59e                       # override ih vs base ih
+    # exact hash-named path (the common/fast case)
+    ovf = _write_asset(d, TID, IID, TH, OV, body=b"OVER")
+    _write_asset(d, TID, IID, TH, BASE, body=b"BASE")       # the sibling base body
+    assert ow._find_compiled_asset(d, TID, TH, IID, OV) == ovf
+    # header fallback: rename BOTH files to UPPERCASE hex (filename no longer matches the computed name)
+    d2 = Path(tempfile.mkdtemp(prefix="ow-afind2-"))
+    _write_asset(d2, TID, IID, TH, OV, name=f"{TID:08X}.{TH:08X}.{IID:08X}.{OV:08X}.asset", body=b"OVER")
+    _write_asset(d2, TID, IID, TH, BASE, name=f"{TID:08X}.{TH:08X}.{IID:08X}.{BASE:08X}.asset", body=b"BASE")
+    got = ow._find_compiled_asset(d2, TID, TH, IID, OV)      # must still find the OVERRIDE, not the base
+    assert got is not None and got.read_bytes().endswith(b"OVER")
+    assert ow._find_compiled_asset(d2, TID, TH, IID, BASE).read_bytes().endswith(b"BASE")  # disambiguates
+    # misses
+    assert ow._find_compiled_asset(d2, TID, TH, IID, 0xdeadbeef) is None
+    assert ow._find_compiled_asset(Path("/no/such/dir"), TID, TH, IID, OV) is None
+
+
+def test_collect_override_assets_collects_and_disambiguates():
+    """_collect_override_assets maps each DECLARED id -> its compiled `.asset` via the SAME
+    declared-id↔manifest-name identity `mod package` uses, then the header-authoritative lookup.
+    Stubs the compile (no game data) so the collection/identity logic is exercised directly."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-collect-"))
+    assets = tmp / "assets"
+    TID, TH, IID, OV, BASE = 0xAAAA1111, 0x1111, 0x2222BBBB, 0xCAFE0001, 0xCAFE0002
+    _write_asset(assets, TID, IID, TH, OV, body=b"OVER")
+    _write_asset(assets, TID, IID, TH, BASE, body=b"BASE")   # base sibling (import), must NOT be chosen
+    mf = _fake_named_manifest(tmp / "x_mod.manifest", [(TID, IID, TH, OV, "WeaponTemplate:MyGun")])
+    src = tmp / "MyGun.xml"; src.write_text("<x/>")
+
+    orig_do, orig_cs = ow.declared_overrides, ow.compile_source
+    ow.declared_overrides = lambda s: ["MyGun"]
+    ow.compile_source = lambda cfg, s, out: (Path(mf), assets)
+    try:
+        with _muted():
+            to_splice, all_iids = ow._collect_override_assets({}, [src], tmp)
+        assert all_iids == {IID}
+        assert len(to_splice) == 1
+        t, i, af, m = to_splice[0]
+        assert (t, i) == (TID, IID)
+        assert af.read_bytes().endswith(b"OVER")            # the override body, never the base
+    finally:
+        ow.declared_overrides, ow.compile_source = orig_do, orig_cs
+
+
+def test_collect_override_assets_precise_error_when_asset_missing():
+    """The old opaque 'none of the declared overrides compiled to an asset' hid WHY. Now: if the
+    manifest names the override but no `.asset` carries its header (the reported env), the error
+    names the override, says the entry was present, and shows where it looked — distinct from a
+    name-miss."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-collect-err-"))
+    assets = tmp / "assets"; assets.mkdir()
+    TID, TH, IID, IH = 0xAAAA1111, 0x1111, 0x2222BBBB, 0xCAFE0001
+    # manifest names MyGun but NO matching .asset on disk (only an unrelated file)
+    _write_asset(assets, 0xDEAD, 0xBEEF, 0x1, 0x2, body=b"x")
+    mf = _fake_named_manifest(tmp / "x_mod.manifest", [(TID, IID, TH, IH, "WeaponTemplate:MyGun")])
+    src = tmp / "MyGun.xml"; src.write_text("<x/>")
+    orig_do, orig_cs = ow.declared_overrides, ow.compile_source
+    ow.declared_overrides = lambda s: ["MyGun"]
+    ow.compile_source = lambda cfg, s, out: (Path(mf), assets)
+    try:
+        with _muted():
+            ow._collect_override_assets({}, [src], tmp)
+        assert False, "expected SystemExit"
+    except SystemExit as e:
+        msg = str(e)
+        assert "MyGun" in msg and "manifest entry is present" in msg, msg
+    finally:
+        ow.declared_overrides, ow.compile_source = orig_do, orig_cs
+    # name-miss case: manifest names something else -> different, precise reason
+    mf2 = _fake_named_manifest(tmp / "y_mod.manifest", [(TID, IID, TH, IH, "WeaponTemplate:Other")])
+    ow.declared_overrides = lambda s: ["MyGun"]
+    ow.compile_source = lambda cfg, s, out: (Path(mf2), assets)
+    try:
+        with _muted():
+            ow._collect_override_assets({}, [src], tmp)
+        assert False, "expected SystemExit"
+    except SystemExit as e:
+        assert "no local manifest entry" in str(e), str(e)
+    finally:
+        ow.declared_overrides, ow.compile_source = orig_do, orig_cs
+
+
 def test_local_readme_is_loud_about_sharing():
     """build-local output is EA-derived; its README must shout LOCAL-ONLY and point at the zero-EA path."""
     tmp = Path(tempfile.mkdtemp(prefix="ow-lreadme-"))

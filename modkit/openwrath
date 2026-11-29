@@ -1214,6 +1214,100 @@ def _apply_overrides(work: Path, cur: Path, stream: str, name: str,
     return cur
 
 
+def _find_compiled_asset(assets_dir: Path, tid: int, th: int, iid: int, ih: int) -> Path | None:
+    """Locate the per-asset `.asset` file a compile wrote for one manifest entry.
+
+    The authority is the `.asset` file's own 32-byte header (TypeId, InstanceId, TypeHash,
+    InstanceHash — the same `<4I>` splice_asset.py reads), NOT its filename. The hash-named filename
+    (`tid.th.iid.ih.asset`) is a convenience that can diverge by toolchain/filesystem — hex casing, a
+    case-sensitive FS, a different separator — and TypeHash/InstanceHash are explicitly non-identity
+    (the stream comparator wildcards them; CLAUDE.md). Worse, ONE (TypeId, InstanceId) routinely has
+    MULTIPLE loose files: an `inheritFrom`-self override emits BOTH the base body and the override
+    body, differing only in InstanceHash — so we must pick the one whose header matches THIS manifest
+    entry, never guess by filename. Fast path: the exact hash-named file (the common case). Fallback:
+    scan the dir and match headers, so a filename that doesn't match the computed name still resolves
+    to the correct asset bytes (fixes `mod build-local`/`bake` silently collecting zero while
+    `mod package` — which never touches loose files — succeeds)."""
+    import struct
+    exact = assets_dir / f'{tid:08x}.{th:08x}.{iid:08x}.{ih:08x}.asset'
+    if exact.exists():
+        return exact
+    if not assets_dir.is_dir():
+        return None
+    for f in sorted(assets_dir.glob("*.asset")):
+        try:
+            with open(f, "rb") as fh:
+                head = fh.read(16)
+        except OSError:
+            continue
+        if len(head) < 16:
+            continue
+        at, ai, ath, aih = struct.unpack_from("<4I", head, 0)
+        if at == tid and ai == iid and ath == th and aih == ih:
+            return f
+    return None
+
+
+def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list, set]:
+    """Compile each mod source and collect the compiled `.asset` for every DECLARED override — the
+    shared front half of `mod bake` and `mod build-local` (invariant 3: ONE declared-id→compiled-asset
+    mapping, the SAME declared-id ↔ manifest-name identity `mod package` already uses).
+
+    Returns `(to_splice, all_iids)` with `to_splice = [(tid, iid, asset_file, manifest), ...]`.
+    Every declared override MUST collect (as `mod package`'s gate requires its declared ids to be
+    emitted); if any doesn't, exits with a PRECISE, per-override diagnostic — which override, whether
+    its manifest entry was missing (a compile/name problem) or its `.asset` file couldn't be located
+    (a loose-file-layout problem), and what was actually present — instead of the old opaque
+    'none of the declared overrides compiled to an asset' that collapsed every cause into one line
+    (reported: an env where this fired yet `mod package` succeeded on the same sources)."""
+    to_splice: list = []
+    all_iids: set = set()
+    uncollected: list = []   # (src_name, declared_id, reason)
+    for src in sources:
+        want = set(declared_overrides(src))
+        print(f"  compiling {src.name} ({len(want)} overrides: {', '.join(sorted(want))})")
+        mf, assets = compile_source(cfg, src, work / src.stem)
+        entries = parse_manifest(str(mf))
+        by_inst: dict = {}
+        for e in entries:
+            inst = (e["name"] or "").split(":", 1)[-1]
+            if inst:
+                by_inst.setdefault(inst, []).append(e)
+        for cid in sorted(want):
+            es = by_inst.get(cid)
+            if not es:
+                named = sorted({(e["name"] or "").split(":", 1)[-1] for e in entries if e["name"]})
+                uncollected.append((src.name, cid,
+                    "no local manifest entry was emitted with that id (the compile emitted: "
+                    + (", ".join(named) if named else "<no named local assets>") + ")"))
+                continue
+            if len(es) > 1:
+                vlog(f"  note: {cid} matched {len(es)} manifest entries; using the first.")
+            e = es[0]
+            af = _find_compiled_asset(assets, e["tid"], e["th"], e["iid"], e["ih"])
+            if af is None:
+                sample = sorted(p.name for p in assets.glob("*.asset"))[:6] if assets.is_dir() else []
+                total = len(list(assets.glob("*.asset"))) if assets.is_dir() else 0
+                uncollected.append((src.name, cid,
+                    f"its manifest entry is present but NO compiled .asset carries its header "
+                    f"(tid={e['tid']:08x} th={e['th']:08x} iid={e['iid']:08x} ih={e['ih']:08x}); "
+                    f"looked in {assets} (exists={assets.is_dir()}, {total} .asset file(s)"
+                    + (f", e.g. {', '.join(sample)}" if sample else "") + ")"))
+                continue
+            to_splice.append((e["tid"], e["iid"], af, mf))
+            all_iids.add(e["iid"])
+    if uncollected:
+        lines = ["error: these declared override(s) did not collect to a compiled asset:"]
+        for sname, cid, why in uncollected:
+            lines.append(f"       {cid} (in {sname}): {why}")
+        lines.append("       `mod package` compiles the SAME sources — if it succeeds while this "
+                     "fails, please file an issue")
+        lines.append("       with the lines above (the .asset count/sample pinpoints a loose-file "
+                     "layout difference).")
+        sys.exit("\n".join(lines))
+    return to_splice, all_iids
+
+
 def cmd_mod_bake(args) -> int:
     import tomllib, tempfile, shutil, glob, subprocess
     proj = Path(args.project).resolve()
@@ -1243,22 +1337,8 @@ def cmd_mod_bake(args) -> int:
 
     work = Path(tempfile.mkdtemp(prefix="openwrath-bake-"))
     try:
-        # 1. compile each source; collect the override assets it declares
-        to_splice = []  # (tid, iid, asset_file, manifest)
-        all_iids = set()
-        for src in sources:
-            want = set(declared_overrides(src))
-            print(f"  compiling {src.name} ({len(want)} overrides: {', '.join(sorted(want))})")
-            mf, assets = compile_source(cfg, src, work / src.stem)
-            for e in parse_manifest(str(mf)):
-                inst = (e["name"] or "").split(":", 1)[-1]
-                if inst in want:
-                    af = assets / f'{e["tid"]:08x}.{e["th"]:08x}.{e["iid"]:08x}.{e["ih"]:08x}.asset'
-                    if af.exists():
-                        to_splice.append((e["tid"], e["iid"], af, mf))
-                        all_iids.add(e["iid"])
-        if not to_splice:
-            sys.exit("error: none of the declared overrides compiled to an asset.")
+        # 1. compile each source; collect the override assets it declares (shared with build-local)
+        to_splice, all_iids = _collect_override_assets(cfg, sources, work)
 
         # 2. resolve target big + the stream, and split overrides into replace (id present) vs insert (new)
         big, stream, stream_iids = find_target_big_and_stream(cfg, target, all_iids, spec.get("stream"))
@@ -1904,22 +1984,8 @@ def cmd_mod_build_local(args) -> int:
 
     work = Path(tempfile.mkdtemp(prefix="openwrath-local-"))
     try:
-        # 1. compile each source; collect the override assets it declares (same as bake).
-        to_splice = []  # (tid, iid, asset_file, manifest)
-        all_iids = set()
-        for src in sources:
-            want = set(declared_overrides(src))
-            print(f"  compiling {src.name} ({len(want)} overrides: {', '.join(sorted(want))})")
-            mf, assets = compile_source(cfg, src, work / src.stem)
-            for e in parse_manifest(str(mf)):
-                inst = (e["name"] or "").split(":", 1)[-1]
-                if inst in want:
-                    af = assets / f'{e["tid"]:08x}.{e["th"]:08x}.{e["iid"]:08x}.{e["ih"]:08x}.asset'
-                    if af.exists():
-                        to_splice.append((e["tid"], e["iid"], af, mf))
-                        all_iids.add(e["iid"])
-        if not to_splice:
-            sys.exit("error: none of the declared overrides compiled to an asset.")
+        # 1. compile each source; collect the override assets it declares (shared with bake).
+        to_splice, all_iids = _collect_override_assets(cfg, sources, work)
 
         # 2. assemble a COMPLETE base stream from the running patch overlay + the base chain (finding 0016).
         #    A mod's static_mod must be COMPLETE (every asset real-data) so each asset's imports resolve to a
