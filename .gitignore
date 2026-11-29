@@ -385,8 +385,15 @@ MigrationBackup/
 # ============================================================================
 # EA Tiberium Wars asset XML (not needed for KW work)
 /CnC3Xml/
-# SAGE/KW XSD schema tree (comes from the KW Mod SDK)
-/schemas/
+# SAGE/KW XSD schema tree (comes from the KW Mod SDK) — BYO, never committed.
+# EXCEPTION: schemas/kw/overlay/ is OpenWrath's OWN, tracked schema-overlay content (the authoring
+# completions EA's published SDK omits) — it must have git history/author (CLAUDE.md invariant 1), so
+# it is re-included while the bring-your-own xsd/ tree stays ignored. Re-including a path under an
+# ignored dir requires un-ignoring each parent first (git rule), hence the stepwise negations.
+/schemas/*
+!/schemas/kw/
+/schemas/kw/*
+!/schemas/kw/overlay/
 # prebuilt native audio dependency (binary blob; possibly EA-derived; unused on Linux)
 **/audio.dll
 /audio.dll

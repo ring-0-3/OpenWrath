@@ -557,6 +557,132 @@ namespace BinaryAssetBuilder.Core.SageXml
             return extension.Particle as XmlSchemaSequence;
         }
 
+        // --- OpenWrath authoring-schema overlay ---------------------------------------------------------
+        // EA's officially published KW Mod SDK schema omits a few AUTHORABLE elements its own engine (and
+        // this compiler) support. Rather than edit a bring-your-own xsd file in place (CLAUDE.md invariant 1 —
+        // the exact gap finding 0013 fell through), those completions live in OWNED, TRACKED overlay files
+        // (schemas/kw/overlay/*.overlay.xml) and are applied here, IN CODE, before Compile().
+        //
+        // This is deliberately SEPARATE from the BindRuntime* augmenters above. Those bind RUNTIME FORMS —
+        // synthetic elements (<VertexData>/<Payload>/runtime channels) with no authoring representation, used
+        // only to pass lossy compiled bytes back through. The overlay is the opposite: ordinary AUTHORABLE
+        // elements wiring EA's OWN already-defined types into a particle EA's published schema simply forgot to
+        // reach. So it is file-driven, reviewable content, not a hardcoded runtime binding. No-op if the overlay
+        // dir is absent (a BYO schema placed outside the standard layout) or a target type/particle shape isn't
+        // found (a drifted or non-KW schema is left exactly as EA shipped it); idempotent per element.
+        private void BindAuthoringSchemaOverlay()
+        {
+            string schemaPath = Settings.Current.SchemaPath;
+            if (string.IsNullOrEmpty(schemaPath))
+            {
+                return;
+            }
+            schemaPath = Path.IsPathRooted(schemaPath)
+                ? Path.GetFullPath(schemaPath)
+                : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), schemaPath));
+            // The schema file sits at <schema-root>/xsd/CnC3Types.xsd; the overlay is its sibling <schema-root>/overlay.
+            string overlayDir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(schemaPath), "..", "overlay"));
+            ApplyAuthoringSchemaOverlay(Schemas, overlayDir);
+        }
+
+        // Read every *.overlay.xml in overlayDir (sorted, deterministic) and apply its entries. Exposed static
+        // so the BCL-only schema self-test can guard it with no game data. Absent/empty dir -> no-op.
+        public static void ApplyAuthoringSchemaOverlay(XmlSchemaSet schemas, string overlayDir)
+        {
+            if (string.IsNullOrEmpty(overlayDir) || !Directory.Exists(overlayDir))
+            {
+                return;
+            }
+            string[] files = Directory.GetFiles(overlayDir, "*.overlay.xml");
+            Array.Sort(files, StringComparer.Ordinal);
+            foreach (string file in files)
+            {
+                ApplyAuthoringSchemaOverlayFromXml(schemas, File.ReadAllText(file));
+            }
+        }
+
+        // Apply one overlay document's <AddElement targetType=.. name=.. type=.. [minOccurs=..] [maxOccurs=..]/>
+        // entries. Split out so the self-test exercises the parse+apply path from an in-memory string (matching
+        // the other BCL-only guards).
+        public static void ApplyAuthoringSchemaOverlayFromXml(XmlSchemaSet schemas, string overlayXml)
+        {
+            XmlDocument doc = new XmlDocument();
+            doc.LoadXml(overlayXml);
+            foreach (XmlNode node in doc.GetElementsByTagName("AddElement"))
+            {
+                if (node is not XmlElement add)
+                {
+                    continue;
+                }
+                string targetType = add.GetAttribute("targetType");
+                string name = add.GetAttribute("name");
+                string type = add.GetAttribute("type");
+                if (string.IsNullOrEmpty(targetType) || string.IsNullOrEmpty(name) || string.IsNullOrEmpty(type))
+                {
+                    continue;
+                }
+                AddAuthoringElement(schemas, targetType, name, type,
+                    add.GetAttribute("minOccurs"), add.GetAttribute("maxOccurs"));
+            }
+        }
+
+        // Add one local xs:element (in the asset namespace) to the content particle of the named global
+        // complexType. Idempotent (an element already present by name is left alone); no-op if the type or a
+        // choice/sequence particle isn't found.
+        private static void AddAuthoringElement(XmlSchemaSet schemas, string targetType, string name, string type,
+                                                string minOccurs, string maxOccurs)
+        {
+            foreach (XmlSchema schema in schemas.Schemas())
+            {
+                foreach (XmlSchemaObject item in schema.Items)
+                {
+                    if (item is not XmlSchemaComplexType complexType || complexType.Name != targetType)
+                    {
+                        continue;
+                    }
+                    if (FindContentParticle(complexType) is not XmlSchemaGroupBase particle
+                        || particle is not (XmlSchemaChoice or XmlSchemaSequence))
+                    {
+                        return; // unexpected shape -> leave the schema exactly as EA shipped it
+                    }
+                    foreach (XmlSchemaObject member in particle.Items)
+                    {
+                        if (member is XmlSchemaElement { Name: not null } existing && existing.Name == name)
+                        {
+                            return; // idempotent: element already reachable
+                        }
+                    }
+                    XmlSchemaElement element = new XmlSchemaElement
+                    {
+                        Name = name,
+                        SchemaTypeName = new XmlQualifiedName(type, XmlNamespace),
+                    };
+                    if (!string.IsNullOrEmpty(minOccurs))
+                    {
+                        element.MinOccursString = minOccurs;
+                    }
+                    if (!string.IsNullOrEmpty(maxOccurs))
+                    {
+                        element.MaxOccursString = maxOccurs;
+                    }
+                    particle.Items.Add(element);
+                    schemas.Reprocess(schema);
+                    return;
+                }
+            }
+        }
+
+        // The content particle (xs:choice/xs:sequence) of a complexType, declared directly or inside a
+        // complexContent extension; null if neither. Walks the uncompiled model, so it must run before Compile().
+        private static XmlSchemaGroupBase FindContentParticle(XmlSchemaComplexType complexType)
+        {
+            if ((complexType.ContentModel as XmlSchemaComplexContent)?.Content is XmlSchemaComplexContentExtension extension)
+            {
+                return extension.Particle as XmlSchemaGroupBase;
+            }
+            return complexType.Particle as XmlSchemaGroupBase;
+        }
+
         private void LoadSchemas(bool countDependencies)
         {
             try
@@ -570,6 +696,7 @@ namespace BinaryAssetBuilder.Core.SageXml
             BindRuntimeAnimationChannels();
             BindRuntimeMeshVertexData();
             BindRuntimeTexturePayload();
+            BindAuthoringSchemaOverlay();
             Schemas.Compile();
             SetupHelperSchemaTypes();
             SortedDictionary<string, StringCollection> dictionary = new SortedDictionary<string, StringCollection>

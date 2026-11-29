@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OpenWrath schema overlay — OWNED, TRACKED authoring-schema completions.
+
+  WHAT THIS IS
+    EA's officially published KW Mod SDK schema (electronicarts/CnC_Modding_Support, the pristine
+    bring-your-own xsd/ tree) is byte-exact what OpenWrath expects for 624 of its 626 files. On exactly
+    TWO files, EA's published schema omits an authorable element that EA's own engine (and OpenWrath's
+    compiler) supports. Those two missing elements are captured HERE, as owned, reviewable, version-
+    controlled content, and applied on top of the PRISTINE schema at schema-load
+    (SchemaSet.ApplyAuthoringSchemaOverlay). The bring-your-own xsd/ files are therefore NEVER edited in
+    place (CLAUDE.md invariant 1 — the exact gap finding 0013 fell through): OpenWrath's additions live
+    in this tracked file with git history/author/timestamp, not as a silent edit to a BYO file.
+
+  WHY NOT AugmentRuntime* (SchemaSet.AugmentRuntime{AnimationChannels,MeshVertexData,TexturePayload})
+    Those bind RUNTIME FORMS — synthetic elements (<VertexData>, <Payload>, runtime channels) that have
+    no authoring representation and exist only to pass lossy compiled bytes back through. These two are
+    the opposite: ordinary AUTHORABLE elements wiring EA's OWN already-defined types into a particle EA's
+    published schema simply forgot to reach. They are benign, optional authoring completions, so they
+    belong in the file-driven authoring overlay, not the in-code runtime-form bindings.
+
+  PROVENANCE (both wire EA's own, already-defined types)
+    * ShareExperience → BehaviorModules choice. Type ShareExperienceBehaviorModuleData is defined in
+      schemas/kw/xsd/Modules/ShareExperienceBehavior.xsd (included by CnC3Types.xsd) and wired end-to-end
+      in source/SageBinaryData/.../Modules/ShareExperienceBehavior.cs +
+      source/BinaryAssetBuilder.XmlCompiler/Marshaler.Modules.ShareExperienceBehavior.cs (dispatched from
+      Marshaler.GameObject.cs as a polymorphic BehaviorModuleData).
+    * ExitPosition → HordeGarrisonContainModuleData sequence. Type Coord3D is a base SAGE type;
+      ExitPosition is marshaled in source/SageBinaryData/.../Modules/HordeGarrisonContain.cs
+      (Coord3D* ExitPosition) alongside its EntryOffset/EntryPosition/ExitOffset siblings.
+
+  Pinned EA source for the pristine baseline: electronicarts/CnC_Modding_Support @
+  3aad8e412961ab543192ae70f8503dc8e178e095, "Kanes Wrath/Schemas/" (GPL v3, archived).
+
+  FORMAT
+    Each <AddElement> adds one local xs:element to the content particle (xs:choice or xs:sequence,
+    direct or inside a complexContent extension) of the named global complexType, in the asset namespace
+    uri:ea.com:eala:asset. Application is idempotent (an element already present by name is left alone)
+    and a no-op if the target type / particle shape is not found (so a drifted or non-KW schema is left
+    exactly as EA shipped it).
+-->
+<SchemaOverlay>
+  <AddElement targetType="BehaviorModules" name="ShareExperience" type="ShareExperienceBehaviorModuleData"/>
+  <AddElement targetType="HordeGarrisonContainModuleData" name="ExitPosition" type="Coord3D" minOccurs="0" maxOccurs="1"/>
+</SchemaOverlay>
