@@ -1450,9 +1450,15 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
                 # DEBUG (step 4): the per-override MATCH decision — no manifest entry for this declared id.
                 dlog(f"[debug]   override {cid}: NO manifest entry matched (declared id not emitted)")
                 named = sorted({(e["name"] or "").split(":", 1)[-1] for e in entries if e["name"]})
-                uncollected.append((src.name, cid,
-                    "no local manifest entry was emitted with that id (the compile emitted: "
-                    + (", ".join(named) if named else "<no named local assets>") + ")"))
+                reason = ("no local manifest entry was emitted with that id (the compile emitted: "
+                          + (", ".join(named) if named else "<no named local assets>") + ")")
+                # An inheritFrom self-override that emits NOTHING almost always means its base `<Include>`
+                # never loaded — the silent 0-asset trap on a case-sensitive FS (finding 0042). Name the
+                # cause + remedy LOUDLY instead of leaving the user to guess (bake + build-local).
+                if cfg.get("sdk"):
+                    for diag in _diagnose_base_includes(src, Path(cfg["sdk"])):
+                        reason += "\n         -> " + diag
+                uncollected.append((src.name, cid, reason))
                 continue
             if len(es) > 1:
                 vlog(f"  note: {cid} matched {len(es)} manifest entries; using the first.")
@@ -1666,20 +1672,114 @@ def _grep_sdk_block(sdk: str, inst: str, want_type: str | None = None):
     return None
 
 
-def _resolve_include_path(val: str, base_dir: Path, sdk: Path) -> Path | None:
-    """Resolve an <Include source> to an on-disk .xml path for define-harvesting. DATA:/ROOT: resolve
-    under the SDK data root; a plain relative path against the including file's dir. ART:/AUDIO: (binary
-    art/audio) are skipped — they hold no <Define>s and must not be pulled in."""
+def _include_target_path(val: str, base_dir: Path, sdk: Path) -> Path | None:
+    """The on-disk path an `<Include source>` POINTS AT (whether or not it exists), or None for
+    ART:/AUDIO: (binary art/audio carry no inheritFrom base). DATA:/ROOT: resolve under the SDK data
+    root; an absolute path is used as-is; a plain relative path resolves against the including file's
+    dir. The single source of the include→path mapping (invariant 3), used both to harvest defines and
+    to diagnose a base include that failed to load."""
     low = val.lower()
     if low.startswith(("art:", "audio:")):
         return None
     if low.startswith(("data:", "root:")):
-        p = sdk / val.split(":", 1)[1].lstrip("/\\").replace("\\", "/")
-    elif re.match(r"^[A-Za-z]:[\\/]", val) or val.startswith("/"):
-        p = Path(val)
-    else:
-        p = base_dir / val
-    return p if (p.suffix.lower() == ".xml" and p.exists()) else None
+        return sdk / val.split(":", 1)[1].lstrip("/\\").replace("\\", "/")
+    if re.match(r"^[A-Za-z]:[\\/]", val) or val.startswith("/"):
+        return Path(val)
+    return base_dir / val
+
+
+def _resolve_include_path(val: str, base_dir: Path, sdk: Path) -> Path | None:
+    """Resolve an <Include source> to an on-disk .xml path for define-harvesting. DATA:/ROOT: resolve
+    under the SDK data root; a plain relative path against the including file's dir. ART:/AUDIO: (binary
+    art/audio) are skipped — they hold no <Define>s and must not be pulled in."""
+    p = _include_target_path(val, base_dir, sdk)
+    return p if (p is not None and p.suffix.lower() == ".xml" and p.exists()) else None
+
+
+def _ci_resolve_disk(target: Path) -> Path | None:
+    """Resolve `target` case-insensitively against the real on-disk entries, segment by segment — the
+    Python mirror of the compiler's `CaseInsensitivePath.Resolve` (invariant 3: the SAME rule, a
+    different runtime). Returns the real-cased path if every segment matches a unique on-disk entry,
+    else None. A no-op (one stat) when the exact-case path already exists."""
+    target = Path(target)
+    if target.exists():
+        return target
+    anchor = Path(target.anchor) if target.anchor else Path.cwd()
+    if not anchor.exists():
+        return None
+    cur = anchor
+    rel = target.relative_to(target.anchor) if target.anchor else target
+    for part in rel.parts:
+        nxt = cur / part
+        if nxt.exists():
+            cur = nxt
+            continue
+        found = None
+        try:
+            for entry in cur.iterdir():
+                if entry.name.lower() == part.lower():
+                    found = entry
+                    break
+        except OSError:
+            return None
+        if found is None:
+            return None
+        cur = found
+    return cur
+
+
+def _source_includes(src_path: Path) -> list[str]:
+    """Every `<Include source="...">` value declared in a mod source (an Include tag may span multiple
+    lines, so scan the raw text rather than relying on XML parse)."""
+    txt = Path(src_path).read_text(encoding="utf-8", errors="replace")
+    return re.findall(r'<Include\b[^>]*?\bsource="([^"]*)"', txt, flags=re.DOTALL)
+
+
+def _diagnose_base_includes(src_path: Path, sdk: Path) -> list[str]:
+    """Explain WHY a self-override compiled to NOTHING by checking its `<Include>` bases against the SDK
+    tree. A silent 0-asset build on a case-sensitive filesystem has exactly two causes, and this names
+    which one (finding 0042):
+      1. the base file EXISTS but only at a different case than the compiler's lower-cased lookup —
+         a BinaryAssetBuilder build WITHOUT the case-insensitive include fix (a stale / incremental
+         build that didn't pick up `CaseInsensitivePath`); REMEDY: rebuild the compiler.
+      2. the base file is MISSING from the SDK tree entirely — an incomplete `sdk`; REMEDY: point
+         `sdk` at a complete tree.
+    The compiler lower-cases an include source before `File.Exists`, so we test the LOWER-CASED on-disk
+    form — exactly what the compiler does. Returns [] when every include resolves at its lower-cased
+    path (a lowercase tree: the compiler is fine and this is not the cause)."""
+    msgs: list[str] = []
+    sdk = Path(sdk)
+    base_src = Path(src_path).parent
+    for raw in _source_includes(src_path):
+        intended = _include_target_path(raw, base_src, sdk)
+        if intended is None:            # art/audio: no inheritFrom base, never the cause
+            continue
+        parent, name = intended.parent, intended.name
+        lowered = parent / name.lower() if parent.exists() else None
+        # Lower-case the WHOLE path under its alias root, matching the compiler's ToLowerInvariant().
+        low = raw.lower()
+        if low.startswith(("data:", "root:")):
+            rel = raw.split(":", 1)[1].lstrip("/\\").replace("\\", "/")
+            lowered = sdk / rel.lower()
+        elif not (re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("/")):
+            lowered = base_src / raw.lower()
+        if lowered is not None and lowered.exists():
+            continue                    # the lower-cased path resolves (lowercase tree) — not the cause
+        real = _ci_resolve_disk(intended)
+        if real is not None:
+            msgs.append(
+                f"the base include '{raw}' exists on disk as '{real}', but NOT at the lower-cased path "
+                f"the compiler looks up ('{lowered}'). Your SDK tree is mixed-case and your "
+                f"BinaryAssetBuilder build is NOT resolving includes case-insensitively — the signature "
+                f"of a stale / incremental compiler build. REBUILD the compiler and retry:\n"
+                f"           tools/setup.sh      (or: dotnet build source/BinaryAssetBuilder.sln -c Debug -p:Platform=x64)")
+        else:
+            msgs.append(
+                f"the base include '{raw}' does not resolve to ANY file under your `sdk` tree ({sdk}); "
+                f"the base it provides is absent, so an inheritFrom override has nothing to merge. Point "
+                f"`sdk` at a COMPLETE tree — the community KanesWrathXMLFiles, or run "
+                f"`openwrath fetch-sdk --with-xml`.")
+    return msgs
 
 
 def _collect_defines(src_path: str, sdk: Path, seen: set | None = None) -> list[str]:

@@ -114,6 +114,14 @@ never report a stated tier as byte-exact ([verification-blind-spots](docs/design
 ## Compiler (XML → binary)
 - ✅ Native-Linux port of BinaryAssetBuilder (runs under `dotnet`, no Wine), byte-faithful to EA's output.
 - ✅ Correct x64→32-bit on-disk pointer layout; case-insensitive paths; native XInclude / expressions / RefPack.
+  - ⚠ **Case-insensitive include resolution must be in the RUNNING build.** EA's official `fetch-sdk --with-xml` tree
+    is **mixed-case** (`GlobalData/`), so a `DATA:GlobalData/Weapon.xml` include only resolves on a case-sensitive FS
+    when `CaseInsensitivePath` is active. A **stale/incremental** `BinaryAssetBuilder` build (missing `ee07a16`)
+    silently compiles **0 local assets** for an `inheritFrom` override — the base include loads empty (finding 0042).
+    `mod build-local`/`bake` now **diagnose this out loud** and prescribe a rebuild. Follow-up (deferred, low priority):
+    there are **two** case-resolvers — `SchemaSet.ResolveCaseInsensitivePath` (schema includes) and
+    `IO.CaseInsensitivePath` (asset/DATA includes) — a §3 duplication to consolidate into one; and the asset-include
+    resolver has **no direct C# unit test** (covered today by the Python mirror + end-to-end build-local).
 - ✅ Cross-stream reference typing via reference manifests (`-rm`).
 - ✅ **42 asset types registered** (`Plugin.cs` `Initialize()`): the five core gameplay types plus the gameplay
   breadth batch (Upgrade, SpecialPower, OCL, FXList, DamageFX, ExperienceLevel, LogicCommand(Set), Stance,

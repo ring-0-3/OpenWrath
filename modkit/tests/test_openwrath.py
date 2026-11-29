@@ -1015,6 +1015,73 @@ def test_collect_override_assets_precise_error_when_asset_missing():
         ow.declared_overrides, ow.compile_source = orig_do, orig_cs
 
 
+def _mk_weapon_tree(root: Path, rel: str) -> Path:
+    """Write a stub GlobalData/Weapon.xml-like base at `root/rel` (case AS GIVEN in `rel`)."""
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('<?xml version="1.0"?>\n<AssetDeclaration xmlns="uri:ea.com:eala:asset">\n'
+                 '<WeaponTemplate id="MammothTankShellWarhead"/>\n</AssetDeclaration>\n')
+    return p
+
+
+def _mk_override_src(tmp: Path) -> Path:
+    src = tmp / "MammothTankShellWarhead.xml"
+    src.write_text(
+        '<?xml version="1.0"?>\n<AssetDeclaration xmlns="uri:ea.com:eala:asset">\n'
+        '  <Includes>\n    <Include type="instance" source="DATA:GlobalData/Weapon.xml" />\n'
+        '  </Includes>\n'
+        '  <WeaponTemplate id="MammothTankShellWarhead" inheritFrom="MammothTankShellWarhead"/>\n'
+        '</AssetDeclaration>\n')
+    return src
+
+
+def test_ci_resolve_disk_mirrors_compiler_case_resolution():
+    """`_ci_resolve_disk` finds a mixed-case file from a lower-cased path (the Python mirror of the
+    compiler's CaseInsensitivePath.Resolve), returns the path unchanged when it already exists, and
+    None when no case-variant exists."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-ci-resolve-"))
+    real = _mk_weapon_tree(tmp, "GlobalData/Weapon.xml")
+    # exact-case: returned unchanged
+    assert ow._ci_resolve_disk(real) == real
+    # lower-cased lookup resolves to the real mixed-case path
+    got = ow._ci_resolve_disk(tmp / "globaldata/weapon.xml")
+    assert got is not None and got.resolve() == real.resolve(), got
+    # genuinely-absent: None
+    assert ow._ci_resolve_disk(tmp / "globaldata/missing.xml") is None
+
+
+def test_diagnose_base_includes_names_stale_build_on_mixed_case_tree():
+    """A mixed-case SDK tree whose base file exists ONLY at a different case than the compiler's
+    lower-cased lookup is the finding-0042 'silent 0 local assets' trap: `_diagnose_base_includes`
+    must name it as a STALE compiler build and prescribe a rebuild (not silence it)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-diag-mixed-"))
+    sdk = tmp / "sdk"; _mk_weapon_tree(sdk, "GlobalData/Weapon.xml")       # mixed-case on disk
+    src = _mk_override_src(tmp)
+    msgs = ow._diagnose_base_includes(src, sdk)
+    assert len(msgs) == 1, msgs
+    assert "REBUILD" in msgs[0] and "case-insensitively" in msgs[0], msgs[0]
+
+
+def test_diagnose_base_includes_silent_on_lowercase_tree():
+    """A lower-case SDK tree resolves the compiler's lower-cased lookup directly — the compiler is
+    fine, so the diagnosis must stay EMPTY (no false 'rebuild' nag on the working community-tree path)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-diag-lower-"))
+    sdk = tmp / "sdk"; _mk_weapon_tree(sdk, "globaldata/weapon.xml")       # all-lowercase on disk
+    src = _mk_override_src(tmp)
+    assert ow._diagnose_base_includes(src, sdk) == []
+
+
+def test_diagnose_base_includes_names_missing_base_on_incomplete_tree():
+    """When the base file is ABSENT from the SDK tree entirely, the diagnosis must say the tree is
+    incomplete and point at a complete tree / fetch-sdk — distinct from the stale-build case."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-diag-missing-"))
+    sdk = tmp / "sdk"; sdk.mkdir()                                         # no Weapon.xml at all
+    src = _mk_override_src(tmp)
+    msgs = ow._diagnose_base_includes(src, sdk)
+    assert len(msgs) == 1 and "does not resolve" in msgs[0], msgs
+    assert "fetch-sdk" in msgs[0] or "KanesWrathXMLFiles" in msgs[0], msgs[0]
+
+
 def test_debug_dumps_metadata_to_stderr_and_stays_silent_by_default():
     """`--debug` (ow._DEBUG) makes the shared build helpers dump the full intermediate state —
     the per-override match decision, the compiled manifest entries + each .asset's own header,

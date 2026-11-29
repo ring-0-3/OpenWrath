@@ -400,6 +400,13 @@ success, or failing loud with Blender's own error if it can't load. Once install
   `git pull` + rebuild (step 2). You can also just skip `init` — run `fetch-sdk` + `extract-manifests` directly.
 - **`fetch-sdk --with-xml` fails with "DRIFT … refusing"** — an older build mistook the opt-in authoring XML for schema
   drift. Fixed: `git pull` + rebuild. (You don't need `--with-xml` for extraction anyway — it's only for compiling.)
+- **`mod build-local`/`mod bake` says "0 local assets" / "did not collect to a compiled asset" — with the EA-official
+  `fetch-sdk --with-xml` tree** — your `BinaryAssetBuilder` build is **stale**: it predates the case-insensitive
+  `<Include>` fix, so a lower-cased `DATA:GlobalData/Weapon.xml` lookup can't find EA's **mixed-case** `GlobalData/`
+  tree on a case-sensitive filesystem, the base include loads empty, and an `inheritFrom` override has nothing to
+  merge (finding 0042). **The command now says this out loud** (it names the exact include and the remedy). Fix:
+  **rebuild the compiler** — `tools/setup.sh` (or `dotnet build source/BinaryAssetBuilder.sln -c Debug -p:Platform=x64`)
+  — then retry. (The community `KanesWrathXMLFiles` tree happens to avoid the trap; the fix makes **both** trees work.)
 - **`mods_dir` MISSING (no Mods folder yet)** — a fresh user has no `Mods\` dir. `openwrath detect` prints the exact
   path to create (it checks both plain `Documents` and **OneDrive-redirected** `Documents`); `mkdir -p "<that path>"`
   and re-run `detect`. Needed before `mod activate` has somewhere to install.

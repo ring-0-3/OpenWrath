@@ -208,6 +208,14 @@ openwrath mod build-local "$PROJ"
 This assembles a complete stream (base data + your edit spliced in). It carries **EA-derived bytes** → **never share
 it**; it's for proving the change on your own machine.
 
+> **If `build-local`/`bake` reports "0 local assets" / "did not collect to a compiled asset"** (most likely when your
+> `sdk` is EA's official `fetch-sdk --with-xml` tree): your compiler build is **stale** — it predates the
+> case-insensitive `<Include>` fix, so it can't resolve the lower-cased `DATA:GlobalData/Weapon.xml` lookup against EA's
+> mixed-case `GlobalData/` on a case-sensitive filesystem, the base include loads empty, and your `inheritFrom` override
+> has nothing to merge (finding 0042). The command now **names this out loud** and tells you to **rebuild the compiler**
+> (`tools/setup.sh`, or `dotnet build source/BinaryAssetBuilder.sln -c Debug -p:Platform=x64`). Rebuild and retry — the
+> fix makes both the EA-official and the community `KanesWrathXMLFiles` trees work.
+
 > Both routes are the same on WSL as on native Linux — the compile is platform-independent. If a build fails,
 > `openwrath mod check "$PROJ"` surfaces the real cause (dangling refs, schema drift) legibly.
 
