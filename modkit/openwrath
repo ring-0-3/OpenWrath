@@ -33,7 +33,9 @@ Subcommands:
 import argparse
 import os
 import re
+import shutil
 import sys
+import time
 from pathlib import Path
 
 # --- verbosity ---------------------------------------------------------------------------
@@ -45,6 +47,129 @@ _VERBOSE = False
 def vlog(msg: str) -> None:
     if _VERBOSE:
         print(msg, file=sys.stderr)
+
+
+# --- progress (sibling of vlog) ----------------------------------------------------------
+# One reusable, dependency-free progress indicator for the genuinely-long loops, so a
+# multi-minute run doesn't look frozen. It is vlog's sibling, with a deliberately different
+# policy:
+#   * vlog      — diagnostics; STDERR; gated behind --verbose (default OFF).
+#   * Progress  — a live bar; STDERR; default ON, but only when stderr is an interactive TTY.
+#
+# HARD rules (invariants above + brief):
+#   1. STDERR ONLY. stdout carries machine output (--json, inspect payloads, piped use) — a
+#      progress byte must NEVER land there. Every write in here targets sys.stderr.
+#   2. TTY-aware. On an interactive terminal we draw a single line updated in place with '\r'.
+#      On a non-TTY (pipe / redirect / CI / non-interactive) we stay SILENT — no '\r' spam, no
+#      fake output; the commands' own stdout lines remain the sparse progress there.
+#   3. No deps — pure stdlib (sys, time, shutil).
+#   4. Honest (invariant 5). Known total -> '[i/N]' + a real bar reflecting items DONE. Unknown
+#      total -> a count-up spinner. Never a fake fill that hits 100% before the work is done; an
+#      early break just clears the line (it never paints a false 100%).
+#   5. Failure-safe. A progress error must never crash the real work — every render is wrapped;
+#      on any error the indicator silently disables itself and the task continues.
+# Invariant 3 (single source of truth): this is THE progress primitive — never sprinkle ad-hoc
+# print('\r...') across commands; construct a Progress.
+_PROGRESS = True            # master switch; --no-progress / a non-interactive signal turns it off
+
+
+def _progress_active() -> bool:
+    """Progress renders only when it is enabled AND stderr is a real interactive terminal.
+    The non-TTY / disabled path is fully silent (rule 2)."""
+    if not _PROGRESS:
+        return False
+    try:
+        return bool(sys.stderr.isatty())
+    except Exception:
+        return False
+
+
+class Progress:
+    """A single-line stderr progress indicator. Use it as a context manager so the line is always
+    cleared, even on an exception or an early break:
+
+        with Progress("ui-gallery", total=len(streams), unit="streams") as p:
+            for i, s in enumerate(streams):
+                p.set(i, suffix=s)      # i done so far; bar + '[i/N]'
+                ... work ...
+            p.set(len(streams))         # complete
+
+    total=None -> an honest count-up spinner (no bar, no false 100%). Only wire it around loops
+    whose body does NOT print to stdout, or the live line and those prints will interleave — use
+    the loop's own stdout lines as progress in that case instead."""
+    _SPIN = "|/-\\"
+    _BAR_W = 24
+
+    def __init__(self, label: str, total: int | None = None, unit: str = ""):
+        self.label = label
+        self.total = total if (total and total > 0) else None
+        self.unit = unit
+        self.n = 0
+        self.active = _progress_active()
+        self._start = time.monotonic()
+        self._last_len = 0
+        self._spin = 0
+
+    def __enter__(self) -> "Progress":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
+
+    def step(self, inc: int = 1, suffix: str = "") -> None:
+        """Advance by `inc` items and redraw."""
+        self.n += inc
+        self._render(suffix)
+
+    def set(self, n: int, suffix: str = "") -> None:
+        """Set the absolute count of items done and redraw."""
+        self.n = n
+        self._render(suffix)
+
+    def _render(self, suffix: str = "") -> None:
+        if not self.active:
+            return
+        try:
+            cols = shutil.get_terminal_size((80, 20)).columns
+            if self.total:
+                frac = 0.0 if self.total <= 0 else min(1.0, max(0.0, self.n / self.total))
+                filled = int(frac * self._BAR_W)
+                if filled >= self._BAR_W:
+                    bar = "=" * self._BAR_W
+                else:
+                    bar = "=" * filled + ">" + " " * (self._BAR_W - filled - 1)
+                # Percentage only on a known total (never on count-up — no fake %, invariant 5).
+                head = f"{self.label} [{bar}] {self.n}/{self.total} ({frac * 100:.1f}%)"
+            else:                                   # unknown total — honest count-up, never a bar
+                self._spin = (self._spin + 1) % len(self._SPIN)
+                head = f"{self.label} {self._SPIN[self._spin]} {self.n}"
+            if self.unit:
+                head += f" {self.unit}"
+            elapsed = time.monotonic() - self._start
+            rate = self.n / elapsed if elapsed > 0 else 0.0
+            if rate >= 0.1:
+                head += f"  ({rate:.1f}/s)"
+            if suffix:
+                head += f"  {suffix}"
+            line = head[: max(0, cols - 1)]         # keep inside the terminal width
+            pad = " " * max(0, self._last_len - len(line))
+            sys.stderr.write("\r" + line + pad)
+            sys.stderr.flush()
+            self._last_len = len(line)
+        except Exception:
+            self.active = False                     # rule 5: never let the bar crash the work
+
+    def close(self) -> None:
+        """Erase the live line cleanly (no stray characters, no false 100%). Idempotent."""
+        if not self.active:
+            return
+        try:
+            sys.stderr.write("\r" + " " * self._last_len + "\r")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        self.active = False
 
 # --- EA's official, published modding content (fetched to the user's own BYO path; NEVER shipped) -------
 # `openwrath fetch-sdk` directs the USER'S machine to download EA's officially-published KW Mod SDK from EA's
@@ -2040,7 +2165,11 @@ def _check_sources(cfg: dict, sources: list[Path], work: Path) -> list[tuple]:
         source-drift, fixed here by fault attribution.)"""
     verifiable = set(our_type_hashes(cfg)) & _loaded_reference_types(cfg)
     issues: list[tuple] = []
-    for src in sources:
+    # Pre-flight compiles each source (a full .NET compile apiece) and runs before EVERY bake /
+    # build-local, so it can dominate the wait. Live counter; body prints nothing to stdout.
+    prog = Progress("pre-flight check", total=len(sources), unit="sources")
+    for idx, src in enumerate(sources):
+        prog.set(idx, suffix=src.name)
         if not src.exists():
             issues.append(("error", str(src), 0, "source file not found"))
             continue
@@ -2073,6 +2202,8 @@ def _check_sources(cfg: dict, sources: list[Path], work: Path) -> list[tuple]:
             if idm:
                 line = _find_id_line(src, idm.group(1))
             issues.append(("error", str(src), line, msg + _actionable_hint(msg)))
+    prog.set(len(sources))
+    prog.close()
     return issues
 
 
@@ -2982,20 +3113,29 @@ def cmd_gen_stringhashes(args) -> int:
         caches = work / "caches"
         caches.mkdir()
         tables = 0
-        for i, src in enumerate(sources):
-            cdir = caches / f"c{i}"
-            # Mirror tools/roundtrip.sh's reference compile, plus -scd to emit the hash table.
-            cmd = ["dotnet", str(bab), str(src), f"-dr:{sdk}", f"-data:{sdk}",
-                   f"-od:{work / ('od%d' % i)}", f"-sp:{schema}",
-                   "-sc:false", "-bc:false", f"-scd:{cdir}"]
-            if rm:
-                cmd.append(f"-rm:{rm}")
-            _run(cmd, capture_output=True, text=True)
-            sh = cdir / "StringHashes.xml"
-            if sh.exists() and sh.stat().st_size > 0:
-                tables += 1
-            vlog(f"  [{i + 1}/{len(sources)}] {src.name}: "
-                 f"{'table' if sh.exists() else 'no table'}")
+        # Each source is a full .NET compile (the whole command can run minutes); a live counter
+        # shows it isn't frozen. Loop body writes nothing to stdout (vlog is stderr+gated), so the
+        # bar never garbles. --verbose still emits the per-file lines below.
+        prog = Progress("gen-stringhashes", total=len(sources), unit="sources")
+        try:
+            for i, src in enumerate(sources):
+                prog.set(i, suffix=src.name)
+                cdir = caches / f"c{i}"
+                # Mirror tools/roundtrip.sh's reference compile, plus -scd to emit the hash table.
+                cmd = ["dotnet", str(bab), str(src), f"-dr:{sdk}", f"-data:{sdk}",
+                       f"-od:{work / ('od%d' % i)}", f"-sp:{schema}",
+                       "-sc:false", "-bc:false", f"-scd:{cdir}"]
+                if rm:
+                    cmd.append(f"-rm:{rm}")
+                _run(cmd, capture_output=True, text=True)
+                sh = cdir / "StringHashes.xml"
+                if sh.exists() and sh.stat().st_size > 0:
+                    tables += 1
+                vlog(f"  [{i + 1}/{len(sources)}] {src.name}: "
+                     f"{'table' if sh.exists() else 'no table'}")
+            prog.set(len(sources))
+        finally:
+            prog.close()
         merged = _collect_stringhashes(caches)
         if not merged:
             sys.exit("error: no StringHashes entries were produced (did any source compile? "
@@ -3031,20 +3171,27 @@ def cmd_extract_manifests(args) -> int:
     if not bigs:
         sys.exit(f"error: no .big archives under {gi} — is the install complete?")
     done = []
-    for stream in BASE_STREAMS:
+    for si, stream in enumerate(BASE_STREAMS, 1):
         member = f"{stream}.manifest"
         hit = None
-        for big in bigs:
-            try:
-                ents = bigextract.entries(str(big))
-            except Exception:
-                continue
-            for nm, foff, fsize in ents:
-                if os.path.basename(nm.replace("\\", "/")).lower() == member:
-                    hit = (big, foff, fsize)
+        # Scanning each .big's table of contents (repeated per base stream) is the slow part; show a
+        # live scan counter. The scan body prints nothing to stdout, and the bar is closed (context
+        # manager) before the per-stream result line below — so the two never interleave. An early
+        # break on a hit just clears the line; it never paints a false 100% (invariant 5).
+        with Progress(f"extract-manifests [{si}/{len(BASE_STREAMS)}] {stream}",
+                      total=len(bigs), unit="bigs") as scan:
+            for bi, big in enumerate(bigs, 1):
+                scan.set(bi, suffix=big.name)
+                try:
+                    ents = bigextract.entries(str(big))
+                except Exception:
+                    continue
+                for nm, foff, fsize in ents:
+                    if os.path.basename(nm.replace("\\", "/")).lower() == member:
+                        hit = (big, foff, fsize)
+                        break
+                if hit:
                     break
-            if hit:
-                break
         if not hit:
             print(f"  (skipped {stream}: no '{member}' in any .big under the install)")
             continue
@@ -4707,7 +4854,7 @@ def cmd_ui_gallery(args) -> int:
     dxt_jobs = []                                   # {entry, dds, png, thumb, tw, th} for the Blender batch
     blender_present = shutil.which("blender") is not None
 
-    for stream in streams:
+    for si, stream in enumerate(streams, 1):
         # One stream's trouble (missing provider, index/decompress failure) must never abort the whole
         # sweep — report it and move on (SystemExit is raised by the inner sys.exit paths; it is NOT an
         # Exception subclass, so both are caught).
@@ -4733,9 +4880,15 @@ def cmd_ui_gallery(args) -> int:
             for hit in buckets["textures"]:
                 skips.append((hit["inst"], stream, f"stream decompress failed: {e}"))
             continue
+        # Live per-texture progress (stderr; the texture loop body prints nothing to stdout, so the
+        # bar never garbles). The label carries the stream position too, so one line conveys both
+        # stream progress and texture progress: "ui-gallery [3/62] mainmenu [==>   ] 37/112 tex".
+        prog = Progress(f"ui-gallery [{si}/{len(streams)}] {stream}",
+                        total=len(buckets["textures"]), unit="tex")
         try:
-            for hit in buckets["textures"]:
+            for ti, hit in enumerate(buckets["textures"], 1):
                 name = hit["inst"]
+                prog.set(ti, suffix=name)
                 try:
                     dds_bytes, info = _decode_texture_record(cfg, name, stream, strict=False, work=work)
                 except _TexSkip as sk:
@@ -4773,6 +4926,7 @@ def cmd_ui_gallery(args) -> int:
                                      "tw": tw, "th": th, "base": base})
                 entries.append(entry)
         finally:
+            prog.close()
             shutil.rmtree(work, ignore_errors=True)
 
     # One Blender batch for every compressed DDS (never per image). Skip-with-reason if absent.
@@ -4911,9 +5065,14 @@ def main() -> int:
     # SUPPRESS so that, when absent at the sub level, it does not clobber a value given before it.
     ap.add_argument("-v", "--verbose", action="store_true", default=False,
                     help="print diagnostics (resolved paths, cache hit/miss, timings) to stderr")
+    ap.add_argument("--no-progress", dest="no_progress", action="store_true", default=False,
+                    help="disable the live stderr progress bar on long commands (it is on by "
+                         "default on a terminal, and already silent when output is piped)")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
                         help="print diagnostics to stderr")
+    common.add_argument("--no-progress", dest="no_progress", action="store_true",
+                        default=argparse.SUPPRESS, help="disable the live stderr progress bar")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("detect", parents=[common],
                    help="auto-discover KW install/prefix/mods/SDK + write config")
@@ -5151,8 +5310,12 @@ def main() -> int:
     ver.set_defaults(func=cmd_verify)
 
     args = ap.parse_args()
-    global _VERBOSE
+    global _VERBOSE, _PROGRESS
     _VERBOSE = getattr(args, "verbose", False)
+    # Progress is default-ON (distinct from --verbose); --no-progress or an explicit opt-out env
+    # turns it off. Non-TTY output is handled inside Progress itself (stays silent — rule 2).
+    _PROGRESS = (not getattr(args, "no_progress", False)
+                 and not os.environ.get("OPENWRATH_NO_PROGRESS"))
     if args.cmd == "detect":
         return cmd_detect(args)
     if args.cmd == "show":

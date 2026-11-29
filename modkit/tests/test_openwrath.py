@@ -2049,6 +2049,141 @@ def test_blender_install_copies_for_strict_snap_confinement():
         sb.close()
 
 
+# --- progress indicator (the one reusable stderr, TTY-aware, no-dep helper) --------------
+class _FakeStream:
+    """A stand-in for sys.stderr/stdout: records every write + answers isatty() as told."""
+
+    def __init__(self, tty: bool):
+        self._tty = tty
+        self.buf: list[str] = []
+
+    def write(self, s):
+        self.buf.append(s)
+        return len(s)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return self._tty
+
+    @property
+    def text(self) -> str:
+        return "".join(self.buf)
+
+
+@contextlib.contextmanager
+def _patched_std(err_tty: bool, out_tty: bool = True, progress: bool = True):
+    """Swap sys.stderr/stdout for fakes and set the master progress switch, restoring all three.
+    Progress writes to the module's `sys`, which is THE sys module — so patching sys.* here is what
+    the helper sees. stdout is a fake too so a test can PROVE nothing leaks to it."""
+    ferr, fout = _FakeStream(err_tty), _FakeStream(out_tty)
+    saved_err, saved_out, saved_prog = sys.stderr, sys.stdout, ow._PROGRESS
+    sys.stderr, sys.stdout, ow._PROGRESS = ferr, fout, progress
+    try:
+        yield ferr, fout
+    finally:
+        sys.stderr, sys.stdout, ow._PROGRESS = saved_err, saved_out, saved_prog
+
+
+def test_progress_tty_draws_live_bar_on_stderr_only():
+    """On a TTY the helper draws a live single-line '\\r' bar with '[i/N] (pct%)' to STDERR, and
+    writes NOTHING to stdout (stdout carries --json / payloads / piped output)."""
+    with _patched_std(err_tty=True) as (ferr, fout):
+        with ow.Progress("job", total=4, unit="x") as p:
+            p.set(1, suffix="a")
+            p.set(2, suffix="b")
+    t = ferr.text
+    assert "\r" in t, "TTY -> a carriage-return live line"
+    assert "1/4" in t and "2/4" in t, "known total -> [i/N]"
+    assert "25.0%" in t and "50.0%" in t, "1-decimal percentage on a known total"
+    assert "[" in t and "]" in t, "a real bar with brackets"
+    assert "a" in t and "b" in t and "x" in t, "suffix + unit shown"
+    assert fout.text == "", "progress must NEVER touch stdout"
+
+
+def test_progress_nontty_is_silent_no_cr_spam():
+    """On a non-TTY (pipe / redirect / CI) the helper emits NO '\\r' spam — it stays fully silent so
+    piped/scripted output is never corrupted."""
+    with _patched_std(err_tty=False) as (ferr, fout):
+        with ow.Progress("job", total=10, unit="x") as p:
+            for i in range(1, 11):
+                p.set(i, suffix=f"item{i}")
+    assert ferr.text == "", "non-TTY -> silent (no \\r spam, no partial output)"
+    assert fout.text == "", "and nothing on stdout either"
+
+
+def test_progress_no_progress_switch_silences_even_on_a_tty():
+    """--no-progress / the master switch off means silence even on an interactive terminal."""
+    with _patched_std(err_tty=True, progress=False) as (ferr, fout):
+        with ow.Progress("job", total=5) as p:
+            p.set(3, suffix="mid")
+    assert ferr.text == "", "switch off -> no progress even on a TTY"
+    assert fout.text == ""
+
+
+def test_progress_unknown_total_counts_up_without_a_fake_percentage():
+    """An unknown total (an rglob generator) shows an honest count-up spinner — never a bar and
+    never a percentage that could falsely imply completion (invariant 5)."""
+    with _patched_std(err_tty=True) as (ferr, _fout):
+        with ow.Progress("scan", unit="bigs") as p:   # total omitted -> count-up
+            p.step(suffix="a.big")
+            p.step(suffix="b.big")
+    t = ferr.text
+    assert "%" not in t, "no fake percentage on a count-up"
+    assert "[" not in t and "]" not in t, "no bar on an unknown total"
+    assert "1" in t and "2" in t, "the running count is shown"
+    assert any(c in t for c in "|/-\\"), "a spinner advances"
+
+
+def test_progress_close_clears_the_line_and_is_idempotent():
+    """Completion erases the live line cleanly (ends by returning the cursor to column 0) and a
+    second close() is a harmless no-op."""
+    with _patched_std(err_tty=True) as (ferr, _fout):
+        p = ow.Progress("job", total=2)
+        p.set(1)
+        p.close()
+        n_after_first = len(ferr.buf)
+        p.close()
+    assert ferr.text.endswith("\r"), "the clear sequence returns to column 0"
+    assert len(ferr.buf) == n_after_first, "second close() writes nothing (idempotent)"
+
+
+def test_progress_is_failure_safe_and_never_crashes_the_work():
+    """A broken stderr must not take the real work down — the helper swallows the error and disables
+    itself (the task matters, the bar doesn't)."""
+    class _BoomStream:
+        def isatty(self):
+            return True
+
+        def write(self, s):
+            raise IOError("boom")
+
+        def flush(self):
+            pass
+
+    saved_err, saved_prog = sys.stderr, ow._PROGRESS
+    sys.stderr, ow._PROGRESS = _BoomStream(), True
+    try:
+        p = ow.Progress("job", total=3)
+        p.set(1)            # must not raise
+        p.step(suffix="x")  # must not raise
+        p.close()           # must not raise
+        assert p.active is False, "a render failure disables further attempts"
+    finally:
+        sys.stderr, ow._PROGRESS = saved_err, saved_prog
+
+
+def test_progress_bar_never_paints_a_false_hundred_percent_before_done():
+    """An early break (count < total) must NOT show a full bar or 100% — the honest-bar rule."""
+    with _patched_std(err_tty=True) as (ferr, _fout):
+        with ow.Progress("scan", total=100) as p:
+            p.set(3, suffix="found-early")   # stopped at 3/100
+    t = ferr.text
+    assert "3/100" in t and "3.0%" in t, "reflects items actually done"
+    assert "100.0%" not in t, "no false completion before the work is done"
+
+
 # --- runner (used when pytest is absent) -------------------------------------------------
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
