@@ -83,11 +83,18 @@ def _hash_tree(label, base):
     out = {}
     for dirpath, dirnames, filenames in os.walk(base, followlinks=True):
         dirnames.sort()
-        # The schema root is schemas/kw, whose xsd/ subtree is BYO (gitignored). Its sibling overlay/ is
-        # OpenWrath's OWN, tracked schema-overlay content -- NOT a BYO input -- so it is excluded here: it must
-        # not be baselined as BYO, and a pristine-EA fetch must verify green with the overlay present.
-        if label == "schema" and Path(dirpath) == Path(base) and "overlay" in dirnames:
-            dirnames.remove("overlay")
+        # The schema root is schemas/kw, whose xsd/ subtree is BYO (gitignored) and IS the pinned baseline.
+        # Two siblings under it are NOT part of that baseline and must be skipped here:
+        #   overlay/ -- OpenWrath's OWN, tracked schema-overlay content (not a BYO input);
+        #   xml/     -- EA's OPT-IN authoring XML (the `sdk` input, placed by `fetch-sdk --with-xml`), which is
+        #               needed only to COMPILE and is deliberately NOT in the schema baseline (it has no pinned
+        #               source and may be a community repackage). Excluding it keeps the schema verify about the
+        #               xsd tree alone, so --with-xml stops reading as drift. (invariant 4: a genuine xsd mismatch
+        #               still refuses; only these two owned/opt-in siblings are excluded.)
+        if label == "schema" and Path(dirpath) == Path(base):
+            for sib in ("overlay", "xml"):
+                if sib in dirnames:
+                    dirnames.remove(sib)
         for name in sorted(filenames):
             full = Path(dirpath) / name
             if not full.is_file():

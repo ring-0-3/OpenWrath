@@ -3171,18 +3171,36 @@ def cmd_init(args) -> int:
         val = found.get(key, "")
         print(f"  [{'ok ' if val else '!! '}] {key:15} {val or '(not found)'}")
 
+    # BYO auto-search roots. Keep these CHEAP: _byo_candidates os.walk()s each (depth 6), so a root on the
+    # WSL 9p mount (/mnt/<drive>/...) stats tens of thousands of entries and effectively hangs init. We
+    # therefore NEVER blind-walk the huge Windows roots (Program Files / Users) — those were only ever a
+    # fallback for a user-placed SDK, and the targeted resolvers are the right path now: `fetch-sdk` places
+    # the schema (and, --with-xml, the authoring SDK) and `extract-manifests` produces base_manifests from
+    # the installed game. We also skip any install/prefix root that lives on the slow mount for the same
+    # reason. Path.home() under WSL is the fast Linux home, so it stays. (native Linux: unchanged — nothing
+    # is under /mnt there.)
+    def _is_slow_mnt(p: Path) -> bool:
+        try:
+            if not is_wsl():
+                return False
+            mnt = WSL_MNT.resolve()
+            rp = Path(p).resolve()
+            return rp == mnt or mnt in rp.parents
+        except Exception:
+            return False
+
     search_roots = [Path.home()]
-    if install:
-        search_roots.append(install)
-    if prefix:
-        search_roots.append(prefix)
-    if is_wsl():
-        for drive in windows_drives():
-            search_roots += [drive / "Users", drive / "Program Files",
-                             drive / "Program Files (x86)"]
+    for r in (install, prefix):
+        if r and not _is_slow_mnt(r):
+            search_roots.append(r)
 
     print("\nbring-your-own:")
+    if is_wsl():
+        print("  (WSL: skipping the slow /mnt Windows-drive crawl — use `openwrath fetch-sdk` for the schema/SDK\n"
+              "   and `openwrath extract-manifests` for base_manifests; both resolve BYO inputs without a walk.)")
     for key in ("sdk", "base_manifests", "schema", "stringhashes"):
+        # Already resolved (from config / probe_byo / a prior fetch-sdk/extract-manifests)? Don't walk for it
+        # at all — _init_byo short-circuits a valid configured value, so no _byo_candidates / os.walk happens.
         found[key] = _init_byo(key, found, search_roots, auto)
         write_config(found)                  # incremental, so a later generator sees earlier keys
 

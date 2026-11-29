@@ -1651,6 +1651,140 @@ def test_fetch_sdk_byo_path_gitignored_overlay_tracked():
     assert trk.returncode != 0, "schemas/kw/overlay/ must be trackable (owned schema overlay, not ignored)"
 
 
+# --- WSL setup-path hardening (Bug A: init must not crawl the slow /mnt Windows drive) ----
+def test_init_wsl_skips_mnt_crawl_and_already_resolved_keys():
+    """Bug A: under WSL, `init`'s BYO phase must (a) NOT os.walk the big Windows roots (/mnt/.../Program
+    Files, /mnt/.../Users) — the 9p crawl that hangs — nor any /mnt install root, and (b) skip the candidate
+    walk entirely for a key already resolved in config. is_wsl()/WSL_MNT are mocked; no real WSL needed."""
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        make_wsl_tree(mnt)                       # game install on /mnt + c/Users/* already exist
+        for d in (mnt / "c/Program Files", mnt / "c/Program Files (x86)"):
+            d.mkdir(parents=True, exist_ok=True)
+        sb.set_wsl(mnt)
+        # Pre-resolve `schema` in config (as `fetch-sdk` does) so init must NOT walk for it.
+        schema = sb.home / "placed/xsd/CnC3Types.xsd"
+        schema.parent.mkdir(parents=True)
+        schema.write_text("<?xml version='1.0'?><xs:schema/>")
+        ow.write_config({"schema": str(schema)})
+        # Spy the BYO candidate search: record which keys trigger it and with which roots.
+        seen_keys, seen_roots = [], []
+        orig = ow._byo_candidates
+        def spy(key, roots):
+            seen_keys.append(key)
+            seen_roots.append([str(Path(r)) for r in roots])
+            return []
+        ow._byo_candidates = spy
+        try:
+            with _muted():
+                rc = ow.cmd_init(argparse.Namespace(non_interactive=True, yes=False))
+        finally:
+            ow._byo_candidates = orig
+        assert rc == 0
+        # (b) an already-resolved key is never walked.
+        assert "schema" not in seen_keys, f"init walked for an already-set key: {seen_keys}"
+        # (a) no search root is on the slow /mnt mount (Program Files / Users / the /mnt game install).
+        flat = [r for roots in seen_roots for r in roots]
+        assert flat, "expected init to still search for the unresolved BYO keys"
+        assert not any(str(mnt) in r for r in flat), f"init searched a slow /mnt root: {flat}"
+        for bad in ("Program Files", "Users"):
+            assert not any(bad in r for r in flat), f"init searched a slow Windows dir ({bad}): {flat}"
+    finally:
+        sb.close()
+
+
+def test_init_native_still_searches_install_and_prefix():
+    """Native Linux is unchanged: install/prefix (local, fast) stay in the BYO search roots."""
+    sb = Sandbox()
+    try:
+        t = make_native_steam(sb.home)
+        seen_roots = []
+        orig = ow._byo_candidates
+        def spy(key, roots):
+            seen_roots.append([str(Path(r)) for r in roots])
+            return []
+        ow._byo_candidates = spy
+        try:
+            with _muted():
+                rc = ow.cmd_init(argparse.Namespace(non_interactive=True, yes=False))
+        finally:
+            ow._byo_candidates = orig
+        assert rc == 0
+        flat = [r for roots in seen_roots for r in roots]
+        assert any(str(t["install"]) == r for r in flat), f"native install must stay a search root: {flat}"
+    finally:
+        sb.close()
+
+
+# --- Bug B: the opt-in authoring XML must not read as schema-baseline drift ---------------
+def test_verify_inputs_excludes_overlay_and_xml_from_schema_root():
+    """Bug B core: `verify-inputs --root schema` must exclude BOTH the owned overlay/ AND the opt-in xml/
+    (the `sdk` input, not part of the pinned schema baseline), while a genuine xsd mismatch STILL refuses."""
+    import subprocess
+    sb = Sandbox()
+    try:
+        repo = _make_fetchsdk_repo(sb.tmp)        # ships tools/verify-inputs.py + a tracked overlay/
+        xsd = repo / "schemas/kw/xsd"; xsd.mkdir(parents=True)
+        (xsd / "CnC3Types.xsd").write_text("<?xml version='1.0'?><xs:schema/>")
+        xml = repo / "schemas/kw/xml"; xml.mkdir(parents=True)
+        (xml / "GlobalData").mkdir()
+        (xml / "GlobalData/Armor.xml").write_text("<AssetDeclaration/>")   # un-baselined authoring XML
+        vi = repo / "tools/verify-inputs.py"
+        env = dict(os.environ, KW_SCHEMA=str(xsd / "CnC3Types.xsd"))
+        def run():
+            return subprocess.run(["python3", str(vi), "--root", "schema"],
+                                  env=env, capture_output=True, text=True)
+        # Seed the baseline (xsd only) with overlay/ + xml/ already on disk.
+        r = subprocess.run(["python3", str(vi), "--baseline", "--root", "schema",
+                            "--i-verified-this-set-is-clean"], env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr or r.stdout
+        baseline = (repo / "inputs.sha256").read_text()
+        assert "schema:xsd/CnC3Types.xsd" in baseline, baseline
+        assert "schema:overlay" not in baseline, "overlay/ must NOT be baselined as BYO"
+        assert "schema:xml" not in baseline, "xml/ must NOT be baselined as the schema BYO"
+        # Verify is GREEN with overlay/ + xml/ present (both excluded from the schema-root walk).
+        assert run().returncode == 0, "verify must ignore overlay/ and xml/ under the schema root"
+        # A real xsd mismatch MUST still refuse (drift code 5) — detection not weakened.
+        (xsd / "CnC3Types.xsd").write_text("TAMPERED")
+        assert run().returncode == 5, "a genuine xsd drift must still refuse (exit 5)"
+    finally:
+        sb.close()
+
+
+def test_fetch_sdk_with_xml_green_places_warns_and_sets_both_keys():
+    """Bug B end-to-end: `fetch-sdk --with-xml` verifies the xsd GREEN, places the XML, WARNS it is not
+    baseline-verified, exits 0, and sets BOTH config keys (schema + sdk). No network (local --from)."""
+    sb = Sandbox()
+    saved = ow.openwrath_dir
+    try:
+        repo = _make_fetchsdk_repo(sb.tmp)
+        ow.openwrath_dir = lambda: repo
+        fix = make_ea_schema_fixture(sb.tmp / "ea")
+        xmlsub = fix / "Kanes Wrath" / "Xml"
+        (xmlsub / "GlobalData").mkdir(parents=True)
+        (xmlsub / "GlobalData/Armor.xml").write_text("<AssetDeclaration/>")
+        # First place xsd-only + seed the baseline from it (what a maintainer does once).
+        with _muted():
+            ow.cmd_fetch_sdk(argparse.Namespace(with_xml=False, force=False, from_dir=str(fix)))
+        _seed_schema_baseline(repo)
+        # Now fetch WITH xml: this used to refuse (xml read as drift). It must now succeed.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = ow.cmd_fetch_sdk(argparse.Namespace(with_xml=True, force=True, from_dir=str(fix)))
+        out = buf.getvalue()
+        assert rc == 0, out
+        assert (repo / "schemas/kw/xml/GlobalData/Armor.xml").exists(), "XML must be placed"
+        cfg = ow.read_config()
+        assert cfg["schema"] == str(repo / "schemas/kw/xsd/CnC3Types.xsd")
+        assert cfg["sdk"] == str(repo / "schemas/kw/xml")
+        assert "NOT baseline-verified" in out, "must honestly warn the XML is not baseline-verified"
+        assert "DRIFT" not in out and "drift" not in out, "the opt-in XML must not trip drift"
+    finally:
+        ow.openwrath_dir = saved
+        sb.close()
+
+
 # --- runner (used when pytest is absent) -------------------------------------------------
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
