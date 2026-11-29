@@ -149,7 +149,8 @@ This downloads **only** `Kanes Wrath/Schemas/` from EA's official repo at a **pi
 `schemas/kw/xsd/` (the gitignored BYO location — it is never committed), and **verifies it against OpenWrath's baseline
 (`inputs.sha256`)**, refusing if a single byte drifts (wrong commit, changed repo, corrupted download). On success it
 sets your `schema` config for you and prints the EA source + commit + license. It needs `git` (already installed in
-step 1) and network access.
+step 1) and network access. **Re-running it when `schemas/kw/xsd/` already exists?** Add `--force` to replace the
+existing tree: `openwrath fetch-sdk --force`.
 
 Also want to **compile** (not just extract/view)? Add EA's authoring XML tree too:
 ```bash
@@ -199,6 +200,11 @@ openwrath init          # guided auto-detect; writes ~/.config/openwrath/config.
 already set. It will fill in `openwrath` (the repo) and often more; it prints each key as `ok` / `--` (bring-your-own)
 / `!!` (should-have-auto-detected). Whatever it couldn't find, you set by hand next.
 
+> **On WSL, `init` is quick and does not crawl your Windows drive** — it auto-detects `game_install`/`openwrath` and
+> points you at the targeted resolvers (`fetch-sdk` for the schema, `extract-manifests` for base_manifests) rather than
+> walking `/mnt/c`. (If `init` instead *hangs* for you, you're on an older build — `git pull` + rebuild step 2.) It's
+> normal for `prefix`, `mods_dir`, `sdk`, `stringhashes` to stay blank — none are needed for extraction.
+
 **b. Fill in anything it missed — edit the config directly:**
 ```bash
 openwrath show                             # view the current config + which paths resolve
@@ -226,9 +232,13 @@ openwrath gen-stringhashes
 ```bash
 openwrath show
 ```
-Every path prints `ok`. For the gallery you specifically need these four as `ok`:
-`game_install`, `openwrath`, `schema`, `base_manifests`. If one is `MISSING-ON-DISK` or blank, fix that path in the
-config and re-run.
+You need exactly these **four** as `ok`: `game_install`, `openwrath`, `schema`, `base_manifests`. If one is blank or
+`MISSING-ON-DISK`, fix it (`schema` → `fetch-sdk`; `base_manifests` → `extract-manifests`; `game_install` → the
+`/mnt/c/...` path) and re-run.
+
+**Everything else can stay blank/missing — that's expected and harmless for extraction:** `prefix` (Linux-Steam/Proton
+only — empty on a native-Windows install), `mods_dir`, `sdk`, `stringhashes`, and `projects_dir [MISSING-ON-DISK]` (a
+default path that just doesn't exist yet). Those only matter for *mod authoring*, not extraction.
 
 ---
 
@@ -280,6 +290,10 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
 - **A gallery tile has no PNG, only a `.dds`** — that texture is compressed and Blender wasn't found; the `.dds` is
   still the byte-exact asset (open it directly), or install Blender for the preview.
 - **`--all` is slow** — it sweeps every UI/apt stream; stick to the default scope or `--stream` for a quick look.
+- **`init` seems to hang on "bring-your-own"** — an older build crawled `/mnt/c` over the slow WSL mount. Fixed:
+  `git pull` + rebuild (step 2). You can also just skip `init` — run `fetch-sdk` + `extract-manifests` directly.
+- **`fetch-sdk --with-xml` fails with "DRIFT … refusing"** — an older build mistook the opt-in authoring XML for schema
+  drift. Fixed: `git pull` + rebuild. (You don't need `--with-xml` for extraction anyway — it's only for compiling.)
 
 > **Reminder:** everything the gallery writes is **EA's bytes** — git-ignored and local-only by design. Share the
 > guide and the tool, never the extracted files.
