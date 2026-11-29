@@ -22,12 +22,23 @@ command (`explorer.exe .`). That's the only Windows↔Linux crossing in the norm
 | **Kane's Wrath** (installed on Windows) | your own copy | reading the streams |
 | **KW Mod SDK schemas** (`CnC3Types.xsd` + its `xsd/` includes) | the **Kane's Wrath Mod SDK** (see below) | the decoder walks records by schema — **required** |
 
-**Where to get the KW Mod SDK.** It's EA's **official, free** modding SDK for *C&C 3: Kane's Wrath* (it was released
-for free; it is not game content). EA no longer hosts it, so get it from a community mirror — search **"Kane's Wrath
-Mod SDK"** on **ModDB** (moddb.com) or the C&C community sites (CNCNZ.com, CNC Labs). The download is usually an
-installer/zip named like *"Kane's Wrath Mod SDK"* (sometimes bundled with the World Builder). Install/unzip it on the
-Windows side (e.g. `C:\kw-mod-sdk`); step 4 copies its `xsd` tree into the repo. *(I can't guarantee any single
-mirror link is live — pick a current ModDB mirror.)*
+**Where to get the KW Mod SDK — the official source.** EA published their own modding support (schemas, XML asset
+tree, shaders, map source) on their **official GitHub**:
+
+> **https://github.com/electronicarts/CnC_Modding_Support** → the **`Kanes Wrath/`** folder (GPL v3, archived for
+> preservation).
+
+Download the repo (green **Code → Download ZIP**, or `git clone`), and use the `Kanes Wrath/` subtree. What this guide
+needs lives under:
+- `Kanes Wrath/Schemas/` — the `.xsd` tree (**contains `CnC3Types.xsd`**) → goes to `schemas/kw/xsd/` (step 4).
+- `Kanes Wrath/Xml/` — the authoring XML tree (the `sdk` path, if you also want to compile).
+
+> ⚠ **Use the `Kanes Wrath/` folder, not `Tiberium Wars/`.** They are different games on the same SAGE engine and
+> their schemas **differ** — KW's `CnC3Types.xsd` is not TW's (finding 0020's TW-vs-KW trap). Verified: EA's official
+> KW `CnC3Types.xsd` is byte-exact what OpenWrath expects.
+>
+> *(Community repackages exist too — e.g. the "KanesWrath-MODSDK-2020" GitHub repo, or WrathEd on ModDB — and their
+> KW content is the same assets; but EA's own repo above is the authoritative source.)*
 
 The base-stream manifests and (optional) StringHashes are **generated for you** by the CLI from the inputs above
 (steps 5c/5d) — you don't hand-extract them.
