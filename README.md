@@ -2,7 +2,8 @@
 
 A **native-Linux, open modding toolchain for Command & Conquer 3: Kane's Wrath** (the SAGE engine) — a
 byte-faithful asset **compiler** and a lossless **decompiler**, plus the stream/archive utilities needed to
-build a mod end to end. No Wine, no Windows VM.
+build a mod end to end. No Wine, no Windows VM — and Windows users run the same native-Linux toolchain under
+WSL (see **[docs/tutorials/setup-windows-wsl.md](docs/tutorials/setup-windows-wsl.md)**).
 
 The point is to make working with Kane's Wrath's data open, native, reproducible, and **learnable** —
 tools that come with their own proof that they work, and docs that explain the format.
@@ -14,7 +15,7 @@ tools that come with their own proof that they work, and docs that explain the f
 | **`BinaryAssetBuilder`** (compiler) | authoring XML → compiled SAGE asset streams, byte-faithful to EA's output. A Linux port of [Qibbi/BinaryAssetBuilder](https://github.com/Qibbi/BinaryAssetBuilder). |
 | **`bab-decompile`** (decompiler) | compiled asset streams → authoring XML. The structural *inverse* of the compiler, so its output recompiles **byte-identically**. |
 | **`pytools/`** | BIG4 archive pack/extract, RefPack (de)compression, and stream/manifest inspect + splice utilities — the rest of the mod pipeline. |
-| **`modkit/`** | `openwrath` — a config-driven developer CLI that drives the whole pipeline: set up (`detect`/`init`), explore (`trace`/`uses`), author (`mod new`/`add`, `mod check`), build & install (`mod bake`, `mod build-local`, `mod package`), toggle (`mod activate`/`deactivate`), and **edit unit textures** (`texture override`/`encode` → record overlay → in-game). Ships no game data. |
+| **`modkit/`** | `openwrath` — a config-driven developer CLI that drives the whole pipeline: set up (`detect`/`init`, `fetch-sdk` — one-command fetch of EA's *official* KW Mod SDK schema, pinned + verified vs `inputs.sha256`; `extract-manifests`), explore (`trace`/`uses`, `ui-gallery` — extract the game's UI art to a browsable contact sheet), author (`mod new`/`add`, `mod check`), build & install (`mod bake`, `mod build-local`, `mod package`), toggle (`mod activate`/`deactivate`), and **edit unit textures** (`texture override`/`encode` → record overlay → in-game). Ships no game data. |
 | **`blender/`** | A Blender add-on — a *thin front-end to the CLI* (no forked format logic). Import a shipped W3D model, see its real textures, edit it, and **export it back byte-exact** (unmodified) or stated-tier (edited). `openwrath blender install` / `model` / `view`. |
 | **`tools/`** | `roundtrip.sh` / `corpus-roundtrip.sh` (the correctness gate), `mesh-repack-gate.sh` + `blender-roundtrip-gate.sh` (the Blender byte-exact gates), `verify-inputs.py` (bring-your-own input-integrity preflight — refuses the gate on drifted inputs), `dev-env.sh` (one-command dev setup), `kw-compile.sh`. |
 
@@ -47,16 +48,28 @@ DXT-compressed DDS), OpenWrath **passes those bytes through** in their shipped f
 — byte-exact where a re-encoder never could be. (Sample-verified against shipped `static_common`, honestly bucketed
 — see COVERAGE.)
 
+Because those texture records round-trip, you can also just **pull the game's UI art out to look at it**:
+`openwrath ui-gallery` decompiles the menu / multiplayer streams' image records to DDS + PNG and emits a browsable
+`index.html` contact sheet — no game running, no EA bytes redistributed. See the
+**[extract-UI-assets tutorial](docs/tutorials/extract-ui-menu-assets.md)**.
+
 **You can edit models and textures in Blender — reaching the game, with the oracle kept honest.** A Blender
 add-on (a thin front-end to the CLI, no forked format logic) imports a shipped W3D model with its real textures,
 and **exports it back**. The claim is tiered, never conflated: an *unmodified* model round-trips **byte-exact**
 (proven by `tools/blender-roundtrip-gate.sh` — `decode ∘ Blender save/reload ∘ export ∘ packer == shipped` across
 the whole W3D graph; the packer itself is validated by the re-pack gate, `tools/mesh-repack-gate.sh`), while an
 *edited* model or texture is **stated-tier** ("the game loads + renders it") — new pixels/geometry have no shipped
-bytes to be exact against, so they are never reported byte-exact. **Editing a unit's texture reaches retail 1.3
-today and is confirmed in-game** (a Blender-painted skin rendering on the Nod Redeemer), delivered as a `Texture`
-record overlay — EA's own method — via `openwrath texture override` → `mod build-local` → `mod activate`. See the
-**[your-first-mod tutorial](docs/tutorials/edit-a-unit-texture-in-blender.md)**.
+bytes to be exact against, so they are never reported byte-exact. Both an edited **texture** and edited **geometry**
+now reach retail 1.3 and are confirmed in-game (stated-tier — the engine loads + renders them, team-colour intact,
+no crash), delivered as a `Texture` / `W3DMesh` **record overlay** — EA's own method — via `openwrath texture
+override` or the Blender *Export OpenWrath Asset* path → `mod build-local` → `mod activate` (a Blender-painted skin
+and an edge-loop-edited chassis mesh on the Nod Redeemer, findings
+[0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md) /
+[0034](docs/findings/0034-mesh-edit-to-in-game-proven-stated-tier.md)). The **skeleton** (`W3DHierarchy`) is one
+tier back: its no-op round-trip is now faithful to float32 with a loud per-pivot gate (finding
+[0040](docs/findings/0040-blender-edited-skeleton-export-drops-bone-roll.md)), but *real* bone edits and the
+in-game skinned result are still open follow-ons. See the
+**[edit-a-unit-texture tutorial](docs/tutorials/edit-a-unit-texture-in-blender.md)**.
 
 **Inputs are verified too, not just outputs.** A committable `inputs.sha256` baseline + a `verify-inputs`
 preflight make the round-trip gate **refuse to run on a drifted bring-your-own input**, so a "verified" result
@@ -67,14 +80,28 @@ bit-reproduced) and **wider per-type coverage**. See **[ROADMAP.md](ROADMAP.md)*
 
 ## Quick start
 
-This repo ships **only code** — no EA game content. You supply the schemas / SDK XML / game data yourself.
-See **[SETUP.md](SETUP.md)** for the full, reproducible setup; the short version:
+This repo ships **only code** — no EA game content. You supply the schemas / SDK XML / game data yourself via
+your own legally-owned game install and EA's official Mod SDK. The primary interface is the **`openwrath` CLI**;
+see **[SETUP.md](SETUP.md)** for the full, reproducible setup (and **[docs/tutorials/setup-windows-wsl.md](docs/tutorials/setup-windows-wsl.md)**
+if you're on Windows). The short version:
 
 ```bash
-source tools/dev-env.sh                       # point the tools at your local SDK/game data
-cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64
-tools/roundtrip.sh GlobalData/Armor.xml       # -> total=207 byte_exact=207 fail=0
+# build the toolchain (.NET 8; see SETUP.md for prerequisites) and put the CLI on PATH
+cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64 && cd ..
+export PATH="$PWD/modkit:$PATH"
+
+openwrath init               # detect your game + write config (confirms your BYO paths)
+openwrath fetch-sdk          # fetch EA's OFFICIAL schema (pinned commit, verified vs inputs.sha256)
+openwrath extract-manifests  # decompress the base-stream manifests from your installed game
+openwrath show               # print the resolved config and flag anything still missing
+
+# then do something:
+openwrath ui-gallery         # extract the UI art to a browsable contact sheet
+openwrath inspect GDIMARV    # decompile + print one asset from the shipped stream
 ```
+
+The raw `dotnet`-level compiler/decompiler and the byte-exact round-trip gate live underneath the CLI and are
+kept for contributors — see SETUP.md's *Lower level* section.
 
 ## License, attribution, and provenance
 
