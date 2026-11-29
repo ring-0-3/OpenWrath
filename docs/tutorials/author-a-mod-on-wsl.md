@@ -214,17 +214,20 @@ it**; it's for proving the change on your own machine.
 ## 5. Install + activate
 
 If the game folder exists but you have no `Mods\` dir yet, `openwrath detect` tells you exactly where to create it (it
-checks both plain `Documents` and **OneDrive-redirected** `Documents`). Create it and re-run `detect`, or:
+checks both plain `Documents` and **OneDrive-redirected** `Documents`). Create it and re-run `detect`.
+
+Then let the CLI do the install — **no manual copy:**
 
 ```bash
-# copy the built package into the Windows Mods dir (mods_dir from `openwrath show`)
-cp -r "$PROJ/dist/MammothPunch" "<mods_dir>/"
-openwrath mod activate MammothPunch
+openwrath mod package "$PROJ" --install   # build the overlay AND copy it into your Mods/ dir
+openwrath mod activate MammothPunch        # add the master-SkuDef line that loads it
 ```
 
-`mod activate` backs up your master SkuDef (once) and adds the `add-config` line that loads the mod. Turn it off with
-`openwrath mod deactivate MammothPunch` (or `--all` to restore the pristine SkuDef). (`mod package --install` can do
-the copy for you in one step; you still add the activate line.)
+`--install` copies the `.big` + `.skudef` into your resolved `mods_dir` for you (it needs `mods_dir` set — see step 5's
+`detect`). `mod activate` then backs up your master SkuDef (once) and adds the `add-config` line that loads the mod;
+turn it off with `openwrath mod deactivate MammothPunch` (or `--all` to restore the pristine SkuDef). `openwrath mod
+build-local "$PROJ" --install` does the same install from the complete-stream build instead of the overlay. (If you
+ever *do* want to place it by hand, the built package is under `"$PROJ/dist/"`.)
 
 ### How activate targets the right path (the WSL fix)
 
