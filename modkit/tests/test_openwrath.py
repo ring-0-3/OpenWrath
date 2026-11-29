@@ -909,6 +909,88 @@ def test_collect_override_assets_precise_error_when_asset_missing():
         ow.declared_overrides, ow.compile_source = orig_do, orig_cs
 
 
+def test_debug_dumps_metadata_to_stderr_and_stays_silent_by_default():
+    """`--debug` (ow._DEBUG) makes the shared build helpers dump the full intermediate state —
+    the per-override match decision, the compiled manifest entries + each .asset's own header,
+    and the collected (tid,iid,file) set — to STDERR as metadata (ids/names/hashes/filenames),
+    never to stdout and never any asset body. Default (ow._DEBUG False) is byte-for-byte silent."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-debug-"))
+    assets = tmp / "assets"
+    TID, TH, IID, OV, BASE = 0xAAAA1111, 0x1111, 0x2222BBBB, 0xCAFE0001, 0xCAFE0002
+    _write_asset(assets, TID, IID, TH, OV, body=b"OVER")
+    _write_asset(assets, TID, IID, TH, BASE, body=b"BASE")
+    mf = _fake_named_manifest(tmp / "x_mod.manifest", [(TID, IID, TH, OV, "WeaponTemplate:MyGun")])
+    src = tmp / "MyGun.xml"; src.write_text("<x/>")
+
+    orig_do, orig_cs, orig_dbg = ow.declared_overrides, ow.compile_source, ow._DEBUG
+    ow.declared_overrides = lambda s: ["MyGun"]
+    ow.compile_source = lambda cfg, s, out: (Path(mf), assets)
+    try:
+        # --- default OFF: not a single debug byte on stderr ---
+        ow._DEBUG = False
+        out0, err0 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out0), contextlib.redirect_stderr(err0):
+            ow._collect_override_assets({}, [src], tmp / "a")
+        assert "[debug]" not in err0.getvalue(), "default (no --debug) must emit nothing to stderr"
+
+        # --- ON: the key sections land on STDERR, and nothing debug-tagged on STDOUT ---
+        ow._DEBUG = True
+        out1, err1 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+            ow._collect_override_assets({}, [src], tmp / "b")
+        e, o = err1.getvalue(), out1.getvalue()
+        # (2a) declared overrides   (2b) a compiled manifest entry with name + hashes
+        assert "declared_overrides = [MyGun]" in e, e
+        assert "entry name='WeaponTemplate:MyGun'" in e and f"tid={TID:08x}" in e, e
+        # (3) the assets-dir listing with each .asset's own 32-byte header
+        assert "assets dir:" in e and f"header tid={TID:08x} iid={IID:08x}" in e, e
+        # (4) the per-override MATCH decision + _find_compiled_asset's path (exact fast-path here)
+        assert "override MyGun: matched manifest entry" in e, e
+        assert "_find_compiled_asset" in e and "EXACT fast-path" in e, e
+        # (4 summary) the collected (tid,iid,file) set
+        assert "collected 1 override asset(s)" in e, e
+        # STDERR only — stdout carries no debug tag, and NO asset body bytes leak anywhere
+        assert "[debug]" not in o, "debug output must go to stderr, not stdout"
+        assert "OVER" not in e and "BASE" not in e, "debug is metadata only — never asset bodies"
+    finally:
+        ow.declared_overrides, ow.compile_source, ow._DEBUG = orig_do, orig_cs, orig_dbg
+
+
+def test_debug_compile_source_dumps_argv_and_compiler_output():
+    """Step 1 of the trace: compile_source dumps the exact `dotnet …` argv + the compiler's own
+    stdout/stderr to STDERR under --debug (so a WSL-only compile failure is diagnosable), and stays
+    silent by default. Mocks _compile_cmd + _run so no .NET/game data is needed (CI-safe)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-debug-cs-"))
+    outdir = tmp / "out"; outdir.mkdir()
+    (outdir / "x_mod.manifest").write_bytes(b"")              # so the glob finds a stream
+
+    class _Proc:
+        returncode = 0
+        stdout = "Compiling WeaponTemplate:MyGun\nDone."
+        stderr = "benign note"
+
+    orig_cmd, orig_run, orig_dbg = ow._compile_cmd, ow._run, ow._DEBUG
+    ow._compile_cmd = lambda cfg, src, od: ["dotnet", "BinaryAssetBuilder.dll", str(src), "-cpf:_mod"]
+    ow._run = lambda cmd, **kw: _Proc()
+    try:
+        ow._DEBUG = False
+        err0 = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err0):
+            ow.compile_source({}, tmp / "MyGun.xml", outdir)
+        assert "[debug]" not in err0.getvalue()
+
+        ow._DEBUG = True
+        err1 = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err1):
+            ow.compile_source({}, tmp / "MyGun.xml", outdir)
+        e = err1.getvalue()
+        assert "argv: dotnet BinaryAssetBuilder.dll" in e and "-cpf:_mod" in e, e
+        assert "compiler stdout" in e and "Compiling WeaponTemplate:MyGun" in e, e
+        assert "compiler stderr" in e and "benign note" in e, e
+    finally:
+        ow._compile_cmd, ow._run, ow._DEBUG = orig_cmd, orig_run, orig_dbg
+
+
 def test_local_readme_is_loud_about_sharing():
     """build-local output is EA-derived; its README must shout LOCAL-ONLY and point at the zero-EA path."""
     tmp = Path(tempfile.mkdtemp(prefix="ow-lreadme-"))

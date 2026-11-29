@@ -49,6 +49,52 @@ def vlog(msg: str) -> None:
         print(msg, file=sys.stderr)
 
 
+# --- deep debug (sibling of vlog) --------------------------------------------------------
+# A failing `mod build-local`/`mod bake` is otherwise OPAQUE: a user on WSL hits a build that
+# doesn't reproduce on Linux and there is nothing to look at. `--debug` (or OPENWRATH_DEBUG)
+# turns on a DEEP trace of the whole override→compile→collect→splice pipeline so the exact
+# divergence is visible. It is vlog's sibling, with a deliberately different policy:
+#   * vlog   — brief diagnostics; gated behind -v/--verbose (default OFF).
+#   * dlog   — the FULL intermediate state; gated behind --debug / OPENWRATH_DEBUG (default OFF),
+#              DISTINCT from --verbose so a normal -v run is never flooded.
+# HARD rules (invariants above + brief):
+#   1. STDERR ONLY — stdout stays clean + pipeable (every write targets sys.stderr).
+#   2. METADATA ONLY (invariant 1 / zero-EA): ids, type/instance names, hashes, filenames,
+#      counts, the compile argv, the compiler's own stdout/stderr. NEVER decoded asset content
+#      or asset bytes. The compile argv carries local paths only — that's fine.
+#   3. ONE debug-print path (invariant 3) — never scatter ad-hoc `print(..., file=sys.stderr)`;
+#      call dlog. The pipeline dumps live inside the SHARED helpers (`compile_source`,
+#      `_collect_override_assets`, `_find_compiled_asset`) so bake AND build-local benefit from
+#      the one implementation.
+#   4. Failure-safe (Progress rule 5): a debug-print error must NEVER break the build — every
+#      call is wrapped; default-OFF produces zero output and zero behavior change.
+_DEBUG = False
+
+
+def dlog(msg: str = "") -> None:
+    if not _DEBUG:
+        return
+    try:
+        print(msg, file=sys.stderr)
+    except Exception:
+        pass                                   # rule 4: debug output never crashes the build
+
+
+def _asset_header(path) -> tuple | None:
+    """The (TypeId, InstanceId, TypeHash, InstanceHash) in a `.asset` file's own 32-byte header —
+    the SAME `<4I>` authority `_find_compiled_asset`/splice_asset.py read (invariant 3, no re-derive).
+    None if unreadable/short. METADATA only (four ints); never reads the asset body."""
+    import struct
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+        if len(head) < 16:
+            return None
+        return struct.unpack_from("<4I", head, 0)
+    except Exception:
+        return None
+
+
 # --- progress (sibling of vlog) ----------------------------------------------------------
 # One reusable, dependency-free progress indicator for the genuinely-long loops, so a
 # multi-minute run doesn't look frozen. It is vlog's sibling, with a deliberately different
@@ -857,7 +903,20 @@ def compile_source(cfg: dict, source: Path, outdir: Path) -> tuple[Path, Path]:
     """Compile one override XML; return (stream_manifest, assets_dir)."""
     import glob
     outdir.mkdir(parents=True, exist_ok=True)
-    r = _run(_compile_cmd(cfg, source, outdir), capture_output=True, text=True)
+    cmd = _compile_cmd(cfg, source, outdir)
+    # DEBUG (step 1): the exact compile argv + the compiler's own stdout/stderr, so a WSL-only
+    # compile divergence is diagnosable. argv = local paths only (zero-EA). Fires only under --debug.
+    if _DEBUG:
+        dlog(f"[debug] compile {source.name}")
+        dlog("[debug]   argv: " + " ".join(cmd))
+    r = _run(cmd, capture_output=True, text=True)
+    if _DEBUG:
+        dlog(f"[debug]   exit: {getattr(r, 'returncode', '?')}")
+        for stream_name in ("stdout", "stderr"):
+            text = getattr(r, stream_name, None) or ""
+            dlog(f"[debug]   compiler {stream_name} ({len(text)} bytes):")
+            for ln in text.splitlines():
+                dlog("[debug]     | " + ln)
     manifests = glob.glob(str(outdir / "*_mod.manifest"))
     if not manifests:
         sys.exit(f"error: compile produced no stream for {source.name}:\n{_compiler_error(r)}")
@@ -1231,8 +1290,11 @@ def _find_compiled_asset(assets_dir: Path, tid: int, th: int, iid: int, ih: int)
     import struct
     exact = assets_dir / f'{tid:08x}.{th:08x}.{iid:08x}.{ih:08x}.asset'
     if exact.exists():
+        # DEBUG (step 4): which path located the body — exact-name fast path here. Fires only under --debug.
+        dlog(f"[debug]     _find_compiled_asset {tid:08x}:{iid:08x} -> EXACT fast-path: {exact.name}")
         return exact
     if not assets_dir.is_dir():
+        dlog(f"[debug]     _find_compiled_asset {tid:08x}:{iid:08x} -> MISS (no assets dir {assets_dir})")
         return None
     for f in sorted(assets_dir.glob("*.asset")):
         try:
@@ -1244,7 +1306,11 @@ def _find_compiled_asset(assets_dir: Path, tid: int, th: int, iid: int, ih: int)
             continue
         at, ai, ath, aih = struct.unpack_from("<4I", head, 0)
         if at == tid and ai == iid and ath == th and aih == ih:
+            dlog(f"[debug]     _find_compiled_asset {tid:08x}:{iid:08x} -> header-scan fallback: {f.name} "
+                 f"(computed name {exact.name} absent)")
             return f
+    dlog(f"[debug]     _find_compiled_asset {tid:08x}:{iid:08x} -> MISS (no .asset header matches "
+         f"tid={tid:08x} th={th:08x} iid={iid:08x} ih={ih:08x})")
     return None
 
 
@@ -1266,8 +1332,31 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
     for src in sources:
         want = set(declared_overrides(src))
         print(f"  compiling {src.name} ({len(want)} overrides: {', '.join(sorted(want))})")
+        # DEBUG (step 2a): the ids this source DECLARES as overrides (what MUST collect).
+        dlog(f"[debug] source {src.name}: declared_overrides = [{', '.join(sorted(want))}]")
         mf, assets = compile_source(cfg, src, work / src.stem)
         entries = parse_manifest(str(mf))
+        # DEBUG (step 2b): every entry the compiled _mod manifest emitted (name/tid/iid/th/ih) — so you
+        # can see whether an entry for the declared id exists and what its name/hashes are.
+        if _DEBUG:
+            dlog(f"[debug]   compiled manifest: {mf} ({len(entries)} entr{'y' if len(entries)==1 else 'ies'})")
+            for e in entries:
+                dlog(f"[debug]     entry name={e['name']!r} tid={e['tid']:08x} iid={e['iid']:08x} "
+                     f"th={e['th']:08x} ih={e['ih']:08x}")
+            # DEBUG (step 3): an `ls` of the compiled assets dir with each .asset's OWN 32-byte header,
+            # so a filename-vs-header divergence (the WSL/case-sensitivity failure mode) is visible.
+            if assets.is_dir():
+                files = sorted(assets.glob("*.asset"))
+                dlog(f"[debug]   assets dir: {assets} ({len(files)} .asset file(s))")
+                for p in files:
+                    h = _asset_header(p)
+                    if h:
+                        dlog(f"[debug]     {p.name}  header tid={h[0]:08x} iid={h[1]:08x} "
+                             f"th={h[2]:08x} ih={h[3]:08x}")
+                    else:
+                        dlog(f"[debug]     {p.name}  header <unreadable>")
+            else:
+                dlog(f"[debug]   assets dir: {assets} (DOES NOT EXIST)")
         by_inst: dict = {}
         for e in entries:
             inst = (e["name"] or "").split(":", 1)[-1]
@@ -1276,6 +1365,8 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
         for cid in sorted(want):
             es = by_inst.get(cid)
             if not es:
+                # DEBUG (step 4): the per-override MATCH decision — no manifest entry for this declared id.
+                dlog(f"[debug]   override {cid}: NO manifest entry matched (declared id not emitted)")
                 named = sorted({(e["name"] or "").split(":", 1)[-1] for e in entries if e["name"]})
                 uncollected.append((src.name, cid,
                     "no local manifest entry was emitted with that id (the compile emitted: "
@@ -1284,6 +1375,9 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
             if len(es) > 1:
                 vlog(f"  note: {cid} matched {len(es)} manifest entries; using the first.")
             e = es[0]
+            # DEBUG (step 4): this declared id matched a manifest entry; _find_compiled_asset logs the body hit.
+            dlog(f"[debug]   override {cid}: matched manifest entry tid={e['tid']:08x} iid={e['iid']:08x} "
+                 f"th={e['th']:08x} ih={e['ih']:08x}" + (f" ({len(es)} candidates)" if len(es) > 1 else ""))
             af = _find_compiled_asset(assets, e["tid"], e["th"], e["iid"], e["ih"])
             if af is None:
                 sample = sorted(p.name for p in assets.glob("*.asset"))[:6] if assets.is_dir() else []
@@ -1296,6 +1390,11 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
                 continue
             to_splice.append((e["tid"], e["iid"], af, mf))
             all_iids.add(e["iid"])
+    # DEBUG (step 4 summary): the collected (tid, iid, file) set handed to the splice/insert stage.
+    if _DEBUG:
+        dlog(f"[debug] collected {len(to_splice)} override asset(s):")
+        for tid, iid, af, _mf in to_splice:
+            dlog(f"[debug]   tid={tid:08x} iid={iid:08x} <- {Path(af).name}")
     if uncollected:
         lines = ["error: these declared override(s) did not collect to a compiled asset:"]
         for sname, cid, why in uncollected:
@@ -1348,10 +1447,17 @@ def cmd_mod_bake(args) -> int:
             hint = (f" Restore it first: openwrath mod revert {target}" if backup.exists()
                     else " No backup found — reinstall the target mod.")
             sys.exit(f"error: the installed {big.name} is truncated/corrupt — refusing to bake from it.{hint}")
+        # DEBUG (step 5): target big + stream resolution and the REPLACE/INSERT split per id.
+        dlog(f"[debug] target big: {big}  stream: {stream} ({len(stream_iids)} iids in stream)")
         replace = [(t, i, af, mf) for (t, i, af, mf) in to_splice if i in stream_iids]
         insert = [(t, i, af, mf) for (t, i, af, mf) in to_splice if i not in stream_iids]
         summary = f"{len(replace)} replaced" + (f", {len(insert)} new (inserted)" if insert else "")
         print(f"  target: {big.name}  stream: {stream}  ({summary})")
+        if _DEBUG:
+            for t, i, af, _mf in replace:
+                dlog(f"[debug]   REPLACE tid={t:08x} iid={i:08x} (id present in target stream)")
+            for t, i, af, _mf in insert:
+                dlog(f"[debug]   INSERT  tid={t:08x} iid={i:08x} (new id, not in target stream)")
 
         # 3. extract that stream, then apply each override (chained): splice existing, insert new.
         cur = work / "extract"
@@ -1362,7 +1468,11 @@ def cmd_mod_bake(args) -> int:
         # SCHEMA-DRIFT GUARD (docs/findings/0010) then the chained splice/insert — both factored into
         # shared helpers so the policy + format knowledge live once (reused by `mod build-local`).
         adopt_th = _insert_drift_guard(insert, cur / f"{stream}.manifest", args.adopt_schema)
+        if _DEBUG and adopt_th:
+            dlog("[debug]   schema-drift adopt_th: "
+                 + ", ".join(f"tid={t:08x}->th={h:08x}" for t, h in adopt_th.items()))
         cur = _apply_overrides(work, cur, stream, name, replace, insert, adopt_th)
+        dlog(f"[debug] applied overrides -> stream dir: {cur}")
 
         # 4. repack a new big, verify it is complete, back up the live one, install, re-verify, else roll back.
         newbig = work / "patched.big"
@@ -1388,6 +1498,7 @@ def cmd_mod_bake(args) -> int:
             shutil.copy2(backup, big)
             sys.exit("error: installed big failed its integrity check — ROLLED BACK from backup. "
                      "Nothing was changed; please retry.")
+        dlog(f"[debug] repacked + installed: {big} (backup {backup.name})")
         print(f"\n  ✓ baked + verified intact. backup: {backup.name}")
         print(f"  revert anytime: openwrath mod revert {target}")
         return 0
@@ -2006,11 +2117,17 @@ def cmd_mod_build_local(args) -> int:
 
         big, archived, ver_arch, ver_bytes = _install_overlay_stream(cfg, stream)
         print(f"  patch overlay: {big.name}")
+        # DEBUG (step 5): base-chain assembly — the overlay big + the archived stream names it provides.
+        dlog(f"[debug] patch overlay big: {big}")
+        dlog("[debug]   archived stream names: "
+             + ", ".join(f"{ext}={archived[ext]}" for ext in _STREAM_EXTS if ext in archived))
+        dlog(f"[debug]   version redirect: {ver_arch} = {_version_postfix(ver_bytes)!r}")
         _extract_stream(big, archived, stream)                       # -> chain/static_mod.*
         chain_prefixes = []
         for cs in _STATIC_CHAIN:
             cbig, carch, _, _ = _install_overlay_stream(cfg, cs)
             print(f"  chain: {cbig.name} ({cs})")
+            dlog(f"[debug] chain big: {cbig} ({cs})")
             _extract_stream(cbig, carch, cs)                         # -> chain/static_common*.*
             chain_prefixes.append(str(chain / cs))
         comp = work / "complete"
@@ -2023,13 +2140,24 @@ def cmd_mod_build_local(args) -> int:
 
         # 3. split REPLACE (id already in the complete stream — the common case) vs INSERT (new), + 0010 guard.
         stream_iids = {e["iid"] for e in parse_manifest(str(comp / f"{stream}.manifest"))}
+        dlog(f"[debug] complete stream manifest: {comp / f'{stream}.manifest'} ({len(stream_iids)} entries)")
         replace = [(t, i, af, mf) for (t, i, af, mf) in to_splice if i in stream_iids]
         insert = [(t, i, af, mf) for (t, i, af, mf) in to_splice if i not in stream_iids]
         print(f"  {len(replace)} replaced, {len(insert)} new (inserted)")
+        # DEBUG (step 5): the REPLACE/INSERT split, per id, so a mis-split is visible.
+        if _DEBUG:
+            for t, i, af, _mf in replace:
+                dlog(f"[debug]   REPLACE tid={t:08x} iid={i:08x} (id present in complete stream)")
+            for t, i, af, _mf in insert:
+                dlog(f"[debug]   INSERT  tid={t:08x} iid={i:08x} (new id, not in complete stream)")
         adopt_th = _insert_drift_guard(insert, comp / f"{stream}.manifest", args.adopt_schema)
+        if _DEBUG and adopt_th:
+            dlog("[debug]   schema-drift adopt_th: "
+                 + ", ".join(f"tid={t:08x}->th={h:08x}" for t, h in adopt_th.items()))
 
         # 4. apply the overrides into the complete stream (shared engine with bake).
         cur = _apply_overrides(work, comp, stream, name, replace, insert, adopt_th)
+        dlog(f"[debug] applied overrides -> stream dir: {cur}")
 
         # 4b. finding 0011: auto-order so a ProjectileNugget's projectile/warhead precede the weapon (else the
         #     forward reference binds to null at load and the weapon silently won't launch). Re-checksums + gates.
@@ -2054,6 +2182,11 @@ def cmd_mod_build_local(args) -> int:
             os.fsync(fh.fileno())
         if not big_is_complete(bigpath):
             sys.exit("error: the packed big failed its integrity check (not a complete BIG4) — refusing.")
+        # DEBUG (step 5): the packed big + its archived entry names/sizes.
+        if _DEBUG:
+            dlog(f"[debug] packed big: {bigpath} ({bigpath.stat().st_size:,} bytes)")
+            for arch, blob in entries:
+                dlog(f"[debug]   entry {arch} ({len(blob):,} bytes)")
 
         # 5b. optional [strings] table in mod.toml → a LOCAL-ONLY <name>-strings.big (custom unit names/tooltips).
         strings_big = _build_strings_big(spec, name, outdir, cfg, pack_big)
@@ -2078,7 +2211,10 @@ def cmd_mod_build_local(args) -> int:
                 shutil.copy2(strings_big, dest / strings_big.name)
             shutil.copy2(outdir / f"{name}.skudef", dest / f"{name}.skudef")
             installed = dest
+            dlog(f"[debug] installed to: {dest}")
 
+        dlog(f"[debug] build complete: out={outdir} big={bigpath} "
+             f"({len(replace)} replaced, {len(insert)} inserted)")
         print(f"\n  ✓ built LOCAL complete mod — {len(replace)} replaced, {len(insert)} inserted.")
         print(f"  ⚠ LOCAL-ONLY: this big carries EA-derived base/patch bytes — do NOT share it. "
               f"(Shareable path: `openwrath mod package` + assemble-at-install; finding 0016.)")
@@ -5187,6 +5323,11 @@ def main() -> int:
                    help="INSERT a new asset of a drifted type by stamping the target stream's schema hash "
                         "for that type (instead of our compiler's). Needed to add assets of types the target "
                         "mod diverged on; verify in-game after. Without this, drift aborts the bake.")
+    b.add_argument("--debug", action="store_true", default=False,
+                   help="dump the full intermediate build state to STDERR (compile argv + compiler "
+                        "stdout/stderr, compiled manifest entries + asset headers, per-override match "
+                        "decisions, splice/insert + checksum + install steps) — metadata only, for "
+                        "diagnosing a build that fails on one machine but not another. Same as OPENWRATH_DEBUG.")
     b.set_defaults(func=cmd_mod_bake)
     r = mod.add_parser("revert", parents=[common],
                        help="restore a target mod's big from the last openwrath backup")
@@ -5232,6 +5373,12 @@ def main() -> int:
                     help="INSERT a new asset of a drifted type by adopting the overlay's schema hash "
                          "(verify in-game). Without this, drift aborts the build.")
     bl.add_argument("--force", action="store_true", help="install even if the game appears to be running")
+    bl.add_argument("--debug", action="store_true", default=False,
+                    help="dump the full intermediate build state to STDERR (compile argv + compiler "
+                         "stdout/stderr, compiled manifest entries + asset headers, per-override match "
+                         "decisions, base-chain assembly, splice/insert + checksum + install steps) — "
+                         "metadata only, for diagnosing a build that fails on one machine but not "
+                         "another (e.g. a WSL-only failure). Same as the OPENWRATH_DEBUG env var.")
     bl.set_defaults(func=cmd_mod_build_local)
     ck = mod.add_parser("check", parents=[common],
                         help="pre-flight validation (dangling refs / unknown fields / schema drift)")
@@ -5376,8 +5523,11 @@ def main() -> int:
     ver.set_defaults(func=cmd_verify)
 
     args = ap.parse_args()
-    global _VERBOSE, _PROGRESS
+    global _VERBOSE, _PROGRESS, _DEBUG
     _VERBOSE = getattr(args, "verbose", False)
+    # Deep build-diagnostics trace — OFF by default, distinct from -v/--verbose. Enabled by the
+    # per-command --debug flag OR the OPENWRATH_DEBUG env var (either does the same). STDERR only.
+    _DEBUG = bool(getattr(args, "debug", False) or os.environ.get("OPENWRATH_DEBUG"))
     # Progress is default-ON (distinct from --verbose); --no-progress or an explicit opt-out env
     # turns it off. Non-TTY output is handled inside Progress itself (stays silent — rule 2).
     _PROGRESS = (not getattr(args, "no_progress", False)
