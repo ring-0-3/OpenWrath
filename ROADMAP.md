@@ -481,6 +481,19 @@ anyone can *check*, not merely trust.
   decode; faithful-not-identical re-encode) — later pillars, each its own dedicated run.
 - 📋 **Art / asset compilers** for new-content mods — the big build. Unlocks making *new* assets, not just editing
   existing ones; a separate effort from the data toolchain above.
+- 📋 **UI — apt (in-game menu/HUD) decode + recompile** (later pillar, deferred — not now). KW's UI screens are
+  compiled **apt** assets (EA's Flash/ActionScript-derived UI system): `AptAptData` (`.apt` layout + ActionScript
+  bytecode), `AptConstData` (`.const` constant pool), `AptDatData` (`.dat` import list), and `AptGeometryData` (vector
+  shapes) — plus the `Texture` art. **Today:** the art is byte-exact (`ui-gallery` / finding 0024) and the apt triplet
+  is **raw-extract-only** (bytes recoverable, not decoded — pair with OpenSAGE to read). **What the decoder unlocks:**
+  *editing KW's own in-game UI* — decode a menu/HUD screen's layout + logic + shapes, change it, **recompile → the game
+  renders your modified UI** (custom menus, reskinned/rearranged layouts, new buttons, HUD changes; part of the long
+  "build a game on SAGE" arc). **Not needed** for extracting or redesigning-the-art-elsewhere (the UI-asset use case —
+  `ui-gallery` already covers that); this is specifically for modding the game's UI itself. **Scope:** a big pillar
+  (Flash-derived bytecode + const pool + geometry), **recon-first** — characterize the format and confirm a byte-exact
+  **round-trip oracle** before building (the `.dat`'s `"; Created by AptToXml"` marker hints EA had an apt↔XML tool;
+  that would be the oracle anchor). OpenSAGE's apt tooling is a **mechanism reference** — study it, reimplement clean,
+  ship nothing of theirs (community ≠ ground truth; BYO/zero-EA holds). Start with a dated recon finding, not a build.
 - ✅ **Blender integration** (viewer → importer → exporter) — **the round-trip tier is DONE.** A Blender
   add-on that is a **thin front-end to the OpenWrath CLI** — scene ⇄ W3X authoring XML — so format knowledge never
   forks into a plugin (§3 at ecosystem scale). The CLI **re-pack equality test** (0025), the **viewer** (0026), the
