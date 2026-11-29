@@ -1076,6 +1076,154 @@ def test_mod_deactivate_all_restores_pristine_skudef():
         ow.read_config, ow.game_running = saved_rc, saved_gr
 
 
+# --- Priority A/B: host-aware install path + WSL mods_dir resolution ----------------------
+# The make-or-break parity item: an activated mod's add-config line must point where the GAME
+# PROCESS reads its Documents. Linux+Proton runs the game in Wine as `steamuser`; WSL runs it
+# NATIVELY on Windows as the REAL user (steamuser does not exist there). is_wsl()/WSL_MNT and the
+# filesystem are mocked — no real WSL, no game. (In-game load stays a human-checklist item.)
+
+def test_mnt_to_winpath_is_inverse_and_rejects_non_mnt():
+    """mnt_to_winpath turns a /mnt mount back into the Windows path the native game resolves, and
+    returns None for anything NOT under the mount (e.g. a Proton-prefix path) — so callers detect
+    the host FROM the resolved path instead of blanket-replacing. Round-trips winpath_to_mnt."""
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        sb.set_wsl(mnt)
+        assert ow.mnt_to_winpath(mnt / "c/Users/Gamer/Documents") == "C:\\Users\\Gamer\\Documents"
+        assert ow.mnt_to_winpath(mnt / "d/SteamLibrary") == "D:\\SteamLibrary"
+        assert ow.mnt_to_winpath(mnt / "c") == "C:\\"                      # drive root
+        win = "C:\\Users\\Gamer\\OneDrive\\Documents"
+        assert ow.mnt_to_winpath(ow.winpath_to_mnt(win)) == win           # inverse of the forward map
+        # a Proton-prefix path is NOT under /mnt -> None (keep the steamuser form):
+        assert ow.mnt_to_winpath(
+            Path("/home/u/.steam/pfx/drive_c/users/steamuser/Documents")) is None
+    finally:
+        sb.close()
+
+
+def test_skudef_line_is_host_aware_proton_vs_native_windows():
+    """Priority A: the add-config line targets where the GAME reads its Documents.
+      * Proton: mods_dir is a prefix path (not /mnt) -> the steamuser form, UNCHANGED.
+      * WSL native Windows: mods_dir is a /mnt mount -> the REAL user's Windows Documents, with a
+        OneDrive redirect carried through automatically (derived from the actual install target)."""
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        sb.set_wsl(mnt)
+        steamuser = ("add-config C:\\users\\steamuser\\Documents\\" + WINE_DOCS_NAME
+                     + "\\Mods\\M\\M.skudef")
+        # no cfg (legacy) and a Proton prefix mods_dir both keep the steamuser form:
+        assert ow._win_mods_skudef_line("M") == steamuser
+        proton_cfg = {"mods_dir": "/x/pfx/drive_c/users/steamuser/Documents/"
+                      + WINE_DOCS_NAME + "/Mods"}
+        assert ow._win_mods_skudef_line("M", proton_cfg) == steamuser
+        # WSL plain Documents -> the real user, NOT steamuser:
+        wsl_cfg = {"mods_dir": str(mnt / "c/Users/Gamer/Documents" / WINE_DOCS_NAME / "Mods")}
+        assert ow._win_mods_skudef_line("M", wsl_cfg) == (
+            "add-config C:\\Users\\Gamer\\Documents\\" + WINE_DOCS_NAME + "\\Mods\\M\\M.skudef")
+        assert "steamuser" not in ow._win_mods_skudef_line("M", wsl_cfg)
+        # WSL OneDrive-redirected Documents -> carried through:
+        od_cfg = {"mods_dir": str(mnt / "c/Users/Gamer/OneDrive/Documents"
+                                  / WINE_DOCS_NAME / "Mods")}
+        assert ow._win_mods_skudef_line("M", od_cfg) == (
+            "add-config C:\\Users\\Gamer\\OneDrive\\Documents\\" + WINE_DOCS_NAME
+            + "\\Mods\\M\\M.skudef")
+    finally:
+        sb.close()
+
+
+def test_find_mods_dir_wsl_resolves_plain_and_onedrive():
+    """Priority B: find_mods_dir_wsl finds Mods under plain Documents AND under OneDrive-redirected
+    Documents (the common modern-Windows layout the old scan missed). Plain is preferred when both
+    exist (the classic location)."""
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        sb.set_wsl(mnt)
+        # OneDrive-only user resolves via the OneDrive branch:
+        od = mnt / "c/Users/Gamer/OneDrive/Documents" / WINE_DOCS_NAME / "Mods"
+        od.mkdir(parents=True)
+        assert ow.find_mods_dir_wsl() == od
+        # add a plain-Documents Mods too -> plain is preferred (listed first):
+        plain = mnt / "c/Users/Gamer/Documents" / WINE_DOCS_NAME / "Mods"
+        plain.mkdir(parents=True)
+        assert ow.find_mods_dir_wsl() == plain
+    finally:
+        sb.close()
+
+
+def test_ensure_mods_dir_wsl_creates_when_missing():
+    """Priority B: a fresh user has no Mods/ — ensure_mods_dir_wsl(create=True) makes it at the best
+    candidate (a Documents root that already holds the game folder) so `mod activate` has a target.
+    Without create it stays None; it never invents a dir when no Windows user is visible."""
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        sb.set_wsl(mnt)
+        assert ow.ensure_mods_dir_wsl(create=True) is None       # no drives mounted -> nothing to do
+        game = mnt / "c/Users/Gamer/Documents" / WINE_DOCS_NAME   # game folder exists, no Mods/ yet
+        game.mkdir(parents=True)
+        assert ow.find_mods_dir_wsl() is None                     # not resolved yet
+        assert ow.ensure_mods_dir_wsl(create=False) is None       # detect-only never creates
+        made = ow.ensure_mods_dir_wsl(create=True)
+        assert made == game / "Mods" and made.is_dir()            # created at the game folder
+        assert ow.find_mods_dir_wsl() == made                     # now resolves
+    finally:
+        sb.close()
+
+
+def test_detect_wsl_hints_mods_dir_creation_when_absent():
+    """Priority B: when no Mods/ exists yet under WSL, `detect` leaves mods_dir unset but prints a
+    concrete 'create it here' hint (the candidate path) so the user can give `mod activate` a target."""
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        lay = make_wsl_tree(mnt)
+        import shutil as _sh
+        _sh.rmtree(lay["mods"])                                   # remove the Mods/, keep the game folder
+        sb.set_wsl(mnt)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ow.cmd_detect(argparse.Namespace())
+        out = buf.getvalue()
+        assert "no Mods folder found yet" in out
+        assert str(mnt / "c/Users/Gamer/Documents" / WINE_DOCS_NAME / "Mods") in out
+        assert ow.read_config().get("mods_dir", "") == ""         # left unset (not fabricated)
+    finally:
+        sb.close()
+
+
+def test_mod_activate_wsl_targets_real_user_documents_and_reverses():
+    """Priority A end-to-end (mocked): under WSL the activate line names the REAL user's Documents
+    (never steamuser), and deactivate removes exactly that line — the two agree because both derive
+    from the resolved /mnt mods_dir via the single _win_mods_skudef_line (invariant 3)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-wsl-activate-"))
+    sb = Sandbox()
+    try:
+        mnt = sb.tmp / "mnt"
+        sb.set_wsl(mnt)
+        mods = mnt / "c/Users/Gamer/Documents" / WINE_DOCS_NAME / "Mods"
+        cfg, sku = _fake_cfg_with_skudef(tmp)
+        cfg["mods_dir"] = str(mods)
+        saved_rc, saved_gr = ow.read_config, ow.game_running
+        ow.read_config = lambda: cfg
+        ow.game_running = lambda: False
+        try:
+            with _muted():
+                ow.cmd_mod_activate(argparse.Namespace(name="WSLMod", force=False))
+            text = sku.read_text()
+            assert "C:\\Users\\Gamer\\Documents" in text and "steamuser" not in text
+            with _muted():
+                ow.cmd_mod_deactivate(argparse.Namespace(name="WSLMod", all=False, force=False))
+            assert "WSLMod" not in sku.read_text()                # deactivate matched + removed it
+            assert "add-big CNC3EP1.big" in sku.read_text()       # untouched content preserved
+        finally:
+            ow.read_config, ow.game_running = saved_rc, saved_gr
+    finally:
+        sb.close()
+
+
 # --- modkit reliability batch 1: legible errors + correct mod check (D1/D2/D3) -----------
 # Provenance: the compiler-failure expected values come from a REAL failing compile captured once
 # (modkit/tests/fixtures/compile_fail_formatexception.*, a BinaryAssetBuilder run on an EA SDK asset,

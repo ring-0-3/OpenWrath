@@ -294,6 +294,14 @@ For the raw step-by-step mechanism (single textures, the `.apt` layout files), s
   `git pull` + rebuild (step 2). You can also just skip `init` — run `fetch-sdk` + `extract-manifests` directly.
 - **`fetch-sdk --with-xml` fails with "DRIFT … refusing"** — an older build mistook the opt-in authoring XML for schema
   drift. Fixed: `git pull` + rebuild. (You don't need `--with-xml` for extraction anyway — it's only for compiling.)
+- **`mods_dir` MISSING (no Mods folder yet)** — a fresh user has no `Mods\` dir. `openwrath detect` prints the exact
+  path to create (it checks both plain `Documents` and **OneDrive-redirected** `Documents`); `mkdir -p "<that path>"`
+  and re-run `detect`. Needed before `mod activate` has somewhere to install.
+- **An activated mod doesn't load in-game (Windows)** — check the `add-config` line your activate wrote into the master
+  SkuDef (`openwrath show` → `install_skudef`). On Windows it must name your **real** user's Documents
+  (`C:\Users\<you>\...` or `...\OneDrive\Documents\...`), **not** `C:\users\steamuser\...` — the native game has no
+  `steamuser` account. OpenWrath picks the right form from your `mods_dir`; a `steamuser` line means `mods_dir` wasn't
+  the real `/mnt/...` Mods dir when you activated. Full authoring flow: [Author a mod on Windows (via WSL)](author-a-mod-on-wsl.md).
 
 > **Reminder:** everything the gallery writes is **EA's bytes** — git-ignored and local-only by design. Share the
 > guide and the tool, never the extracted files.

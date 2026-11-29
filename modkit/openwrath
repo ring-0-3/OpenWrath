@@ -180,6 +180,24 @@ def winpath_to_mnt(winpath: str) -> Path:
     return WSL_MNT / m.group(1).lower() / m.group(2).replace("\\", "/")
 
 
+def mnt_to_winpath(p: Path) -> str | None:
+    """Inverse of winpath_to_mnt: a WSL mount ('/mnt/c/Users/Gamer/Documents') back to the Windows
+    path the NATIVE-WINDOWS game resolves ('C:\\Users\\Gamer\\Documents'). Returns None when `p` is
+    not under a /mnt/<letter> drive mount (e.g. a Proton prefix path), so callers can detect the
+    host kind FROM the resolved path rather than blanket-replacing (invariant: Proton stays correct).
+    Derived from WSL_MNT so tests can redirect the mount; no resolve() (the target need not exist)."""
+    try:
+        rel = Path(p).relative_to(WSL_MNT)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if not parts or len(parts[0]) != 1 or not parts[0].isalpha():
+        return None
+    drive = parts[0].upper()
+    tail = "\\".join(parts[1:])
+    return f"{drive}:\\{tail}" if tail else f"{drive}:\\"
+
+
 # --- Steam / prefix discovery ------------------------------------------------------------
 def steam_roots() -> list[Path]:
     home = Path.home()
@@ -233,20 +251,67 @@ def find_mods_dir(prefix: Path) -> Path | None:
     return docs if docs.exists() else None
 
 
-def find_mods_dir_wsl() -> Path | None:
-    """On WSL there is no Wine prefix — the Mods dir lives in the Windows user's Documents.
-    Scan /mnt/<drive>/Users/<user>/Documents/<game>/Mods, skipping the built-in accounts."""
-    skip = {"Public", "Default", "All Users", "Default User"}
+_WSL_SKIP_USERS = {"Public", "Default", "All Users", "Default User"}
+
+
+def _wsl_user_dirs():
+    """Yield each real Windows-user home under every mounted drive (skipping built-in accounts)."""
     for drive in windows_drives():
         users = drive / "Users"
         if not users.exists():
             continue
         for ud in sorted(users.iterdir()):
-            if not ud.is_dir() or ud.name in skip:
-                continue
-            docs = ud / "Documents" / WINE_DOCS_NAME / "Mods"
-            if docs.exists():
-                return docs
+            if ud.is_dir() and ud.name not in _WSL_SKIP_USERS:
+                yield ud
+
+
+def _wsl_docs_roots(ud: Path):
+    """The Documents roots to check for a Windows user, in preference order. Modern Windows often
+    REDIRECTS Documents into OneDrive (…/OneDrive/Documents), so a plain-Documents-only scan misses
+    those installs. Plain Documents is listed first (the classic location), OneDrive second."""
+    return [ud / "Documents", ud / "OneDrive" / "Documents"]
+
+
+def find_mods_dir_wsl() -> Path | None:
+    """On WSL there is no Wine prefix — the Mods dir lives in the Windows user's Documents, which the
+    NATIVE-Windows game reads. Scan /mnt/<drive>/Users/<user>/{Documents,OneDrive/Documents}/<game>/
+    Mods, skipping the built-in accounts. Returns the first existing Mods dir, or None."""
+    for ud in _wsl_user_dirs():
+        for docs in _wsl_docs_roots(ud):
+            mods = docs / WINE_DOCS_NAME / "Mods"
+            if mods.exists():
+                return mods
+    return None
+
+
+def wsl_mods_dir_candidate() -> Path | None:
+    """Where the Mods dir SHOULD live when it does not exist yet (a fresh user has no Mods/). Prefer a
+    Documents root that already holds the game's own folder (so we attach to the real install's
+    Documents, OneDrive-redirected or not); else the first user's plain Documents. Returns the full
+    …/<game>/Mods path to create, or None if no Windows user home is visible. Does NOT create it."""
+    best_game = None   # a Documents/<game> that already exists -> strongest signal
+    first_plain = None
+    for ud in _wsl_user_dirs():
+        for docs in _wsl_docs_roots(ud):
+            if first_plain is None and docs.exists():
+                first_plain = docs / WINE_DOCS_NAME / "Mods"
+            if best_game is None and (docs / WINE_DOCS_NAME).exists():
+                best_game = docs / WINE_DOCS_NAME / "Mods"
+    return best_game or first_plain
+
+
+def ensure_mods_dir_wsl(create: bool = False) -> Path | None:
+    """Resolve the WSL Mods dir, optionally CREATING it when absent (a fresh user has none, so
+    `mod activate`/install would have no target). Returns the existing Mods dir if found; else, when
+    `create`, mkdir the best candidate (wsl_mods_dir_candidate) and return it; else None."""
+    found = find_mods_dir_wsl()
+    if found:
+        return found
+    if create:
+        cand = wsl_mods_dir_candidate()
+        if cand:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
     return None
 
 
@@ -292,10 +357,13 @@ def cmd_detect(_args) -> int:
     if root:    found["steam_root"] = str(root)
     if install: found["game_install"] = str(install)
     if prefix:  found["prefix"] = str(prefix)
+    wsl_mods_hint = None
     if prefix and (mods := find_mods_dir(prefix)):
         found["mods_dir"] = str(mods)
     elif is_wsl() and (mods := find_mods_dir_wsl()):
         found["mods_dir"] = str(mods)
+    elif is_wsl() and (cand := wsl_mods_dir_candidate()):
+        wsl_mods_hint = cand   # no Mods/ yet — suggest creating it so `mod activate` has a target
     if install and (sku := find_install_skudef(install)): found["install_skudef"] = str(sku)
     found["openwrath"] = str(repo)
     found.setdefault("projects_dir", str(default_projects_dir()))   # computed default; user override preserved
@@ -310,6 +378,10 @@ def cmd_detect(_args) -> int:
         mark = "ok " if val else ("-- " if kind == "byo" else "!! ")
         print(f"  [{mark}] {key:15} {val or '(not found — ' + desc + ')'}")
     print(f"\nconfig written -> {CONFIG_PATH}")
+    if wsl_mods_hint is not None:
+        print(f"\n  → no Mods folder found yet. Create it (then re-run detect), e.g.:")
+        print(f"        mkdir -p \"{wsl_mods_hint}\"")
+        print(f"     or set mods_dir to it in the config above.")
     if missing:
         byo = [k for k in missing if dict((s[0], s[1]) for s in SCHEMA)[k] == "byo"]
         auto = [k for k in missing if k not in byo]
@@ -1327,10 +1399,29 @@ def _zero_ea_gate(emitted: set, declared: set) -> tuple[set, set]:
     return emitted - declared, declared - emitted
 
 
-def _win_mods_skudef_line(name: str) -> str:
-    """The master-SkuDef `add-config` line that activates this mod. The game resolves it inside its
-    own wine view, so the fixed `C:\\users\\steamuser\\Documents\\...` form is correct on every host
-    (it mirrors the lines the stock launcher writes for GodMode / SecondIsomer)."""
+def _win_mods_skudef_line(name: str, cfg: dict | None = None) -> str:
+    """The master-SkuDef `add-config` line that activates this mod.
+
+    The path must name where the GAME PROCESS looks for its Documents, and that differs by host:
+      * Linux + Proton — the game runs INSIDE Wine as the `steamuser` account, so
+        `C:\\users\\steamuser\\Documents\\...` is what it resolves (and the resolved `mods_dir` is a
+        Proton-prefix path, never under /mnt). This mirrors the stock launcher's GodMode /
+        SecondIsomer lines on a Proton install. This is the default / fallback form.
+      * WSL — the game runs NATIVELY on Windows as the REAL user, whose Documents is
+        `C:\\Users\\<RealUser>\\Documents\\...` (or a OneDrive-redirected variant). `steamuser` does
+        not exist there, so the steamuser form would point the native game at a path it never reads
+        and the mod would SILENTLY not load.
+
+    We DETECT the host from the resolved `mods_dir`: if it is a /mnt drive mount (the native-Windows
+    case), derive the real Windows path from it (which also carries any OneDrive redirect for free,
+    since it is the ACTUAL install target); otherwise keep the steamuser form for Proton. This is a
+    targeted detect-don't-blanket-replace — both hosts stay correct. `cfg=None` preserves the legacy
+    steamuser form (used by call sites that only document the line shape)."""
+    md = (cfg or {}).get("mods_dir")
+    if md:
+        win_mods = mnt_to_winpath(Path(md))
+        if win_mods is not None:           # mods_dir is a /mnt mount -> native-Windows (WSL) target
+            return f"add-config {win_mods}\\{name}\\{name}.skudef"
     return (f"add-config C:\\users\\steamuser\\Documents\\{WINE_DOCS_NAME}"
             f"\\Mods\\{name}\\{name}.skudef")
 
@@ -1348,7 +1439,7 @@ def _write_pkg_readme(outdir: Path, name: str, cfg: dict, stream: str, ids: list
         f"     Mods/{name}/{name}.skudef", "",
         "2. Open your master SkuDef (CNC3EP1_<lang>_<version>.SkuDef in the game install",
         "   folder) and add this line next to the other add-config lines:",
-        f"     {_win_mods_skudef_line(name)}", "",
+        f"     {_win_mods_skudef_line(name, cfg)}", "",
         "3. Launch Kane's Wrath. To uninstall: remove that line (and this folder).", "",
         "Built with OpenWrath — a native-Linux, open Kane's Wrath modding toolchain.", ""]
     (outdir / "README.txt").write_text("\n".join(lines), encoding="utf-8")
@@ -1363,7 +1454,7 @@ def _print_registration(cfg: dict, name: str, installed: Path | None) -> None:
         print(f"         {md}/{name}/")
         step += 1
     print(f"    {step}. Add this line to your master SkuDef so the launcher loads the mod:")
-    print(f"         {_win_mods_skudef_line(name)}")
+    print(f"         {_win_mods_skudef_line(name, cfg)}")
     if cfg.get("install_skudef"):
         print(f"       (your master SkuDef: {cfg['install_skudef']})")
     step += 1
@@ -1506,7 +1597,13 @@ _STATIC_CHAIN = ("static_common_2", "static_common_1", "static_common")
 
 def _iter_bigs(*roots):
     """Yield every `.big` under the given roots, read-only. The ONE big-discovery walk (invariant 3),
-    reused by the overlay installer, the stream explorer, and the stream locator."""
+    reused by the overlay installer, the stream explorer, and the stream locator.
+
+    WSL perf note (Priority-E audit): when a root is on /mnt this rglob crosses the slow Windows
+    filesystem, but it is BOUNDED to the game_install/mods_dir (never a blind /mnt crawl) and runs
+    one-shot per user-invoked command — unlike the `init` auto-search hang that was fixed. Left
+    unbounded on purpose: KW scatters .big files across Core/patch subdirs with no guaranteed flat
+    layout, so a depth cap would risk MISSING archives in non-standard installs (correctness > speed)."""
     for root in roots:
         if root and Path(root).is_dir():
             yield from sorted(Path(root).rglob("*.big"))
@@ -1823,7 +1920,7 @@ def _write_local_readme(outdir: Path, name: str, cfg: dict, stream: str, base_bi
         f"     Mods/{name}/{name}.skudef", "",
         "2. Add this line to your master SkuDef (CNC3EP1_<lang>_<version>.SkuDef),",
         "   next to the other add-config lines:",
-        f"     {_win_mods_skudef_line(name)}", "",
+        f"     {_win_mods_skudef_line(name, cfg)}", "",
         "3. Launch Kane's Wrath. To uninstall: remove that line (and this folder).", "",
         "Built with OpenWrath — a native-Linux, open Kane's Wrath modding toolchain.", ""]
     (outdir / "README.txt").write_text("\n".join(lines), encoding="utf-8")
@@ -4613,7 +4710,7 @@ def cmd_mod_activate(args) -> int:
     if game_running() and not args.force:
         sys.exit("error: Kane's Wrath appears to be RUNNING — close it before activate (or --force).")
     sku = _master_skudef(cfg)
-    line = _win_mods_skudef_line(name)
+    line = _win_mods_skudef_line(name, cfg)
     text = sku.read_text(encoding="utf-8", errors="replace")
     orig = _orig_backup(sku)
     if not orig.exists():
@@ -4658,7 +4755,7 @@ def cmd_mod_deactivate(args) -> int:
     name = args.name
     if not name:
         sys.exit("error: pass a mod name, or --all to restore the pristine SkuDef.")
-    line = _win_mods_skudef_line(name)
+    line = _win_mods_skudef_line(name, cfg)
     nrm = lambda s: s.strip().lower()
     lines = sku.read_text(encoding="utf-8", errors="replace").splitlines()
     kept = [l for l in lines if nrm(l) != nrm(line)]
