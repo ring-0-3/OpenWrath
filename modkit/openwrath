@@ -614,6 +614,83 @@ def parse_manifest(path: str) -> list[dict]:
     return out
 
 
+def _manifest_patch_bases(path: str) -> list[str]:
+    """The base-patch manifest filenames a v5 manifest references (the referenced-manifest table's
+    flag byte == 2 marks a PATCH base; 1 is an ordinary cross-stream ref). These are EXACTLY what the
+    compiler's `-bps` recursively requires — BAB's `Manifest.Load`/`ProcessBasePatchStream` loads each
+    patch base by name and throws `ArgumentException: Base patch manifest <x> does not exist.` if it's
+    absent (finding 0016). Reuses the shared v5 layout constants (invariant 3: one source of truth for
+    the manifest format). Returns [] if the file can't be read/parsed."""
+    import struct
+    try:
+        b = Path(path).read_bytes()
+    except OSError:
+        return []
+    if len(b) < MANIFEST_V5_HDR:
+        return []
+    h = struct.unpack_from("<11I", b, 4)
+    n, arsz, rmsz = h[2], h[7], h[8]                       # AssetCount, AssetRefBufSize, RefManNameBufSize
+    start = MANIFEST_V5_HDR + n * MANIFEST_ENTRY + arsz    # the referenced-manifest-name buffer
+    buf = b[start:start + rmsz]
+    out, i = [], 0
+    while i < len(buf):
+        flag = buf[i]; i += 1                              # v>=4 prefixes each name with a 1-byte flag
+        try:
+            j = buf.index(b"\x00", i)
+        except ValueError:
+            break
+        name = buf[i:j].decode("latin1", "replace")
+        i = j + 1
+        if flag == 2 and name:                            # 2 == patch base (IsPatch in Manifest.cs)
+            out.append(name)
+    return out
+
+
+def _required_base_chain(bm: Path, top_manifests) -> list[str]:
+    """Every base-patch manifest the compiler must find (in `bm`) to load `top_manifests` via `-bps`,
+    discovered by recursively following each manifest's own PATCH references — the exact resolution BAB
+    performs. The RULE derived from the bytes, never a hardcoded list (invariant 2): widen the base
+    streams and this still extracts precisely the chain each actually patches onto. A referenced base
+    whose file is absent is still reported (so the preflight can name it); the walk just can't recurse
+    into a file it can't read."""
+    need, seen, stack = [], set(), list(top_manifests)
+    while stack:
+        m = stack.pop()
+        for base in _manifest_patch_bases(str(bm / m)):   # [] if m is missing/unreadable
+            if base not in seen:
+                seen.add(base)
+                need.append(base)
+                stack.append(base)
+    return need
+
+
+def _check_base_patch_chain(bm: Path) -> None:
+    """Preflight for the authoring (`-bps`) build paths: the `_2` patch manifests that `_compile_cmd`
+    passes to `-bps`/`-rm` each patch onto an UNVERSIONED base (`static_common_2` → `static_common`,
+    etc.). If that base chain is absent from `base_manifests`, every source aborts with
+    `ArgumentException: Base patch manifest … does not exist.` and the build silently collapses to 0
+    local assets (finding 0016). Fail LEGIBLY here — naming the missing base(s) and the one-command fix
+    — rather than let a green-looking build emit nothing. No-op once the chain is present. (Decode / `-rm`
+    / `mod check` tolerate the missing base by design — this guards only the hard-`-bps` authoring build.)"""
+    tops = ["static_common_2.manifest", "global_common_2.manifest"]   # what -bps/-rm load (see _compile_cmd)
+    missing: list[str] = []
+    for top in tops:
+        if not (bm / top).exists():
+            continue   # a missing TOP is a separate, already-reported condition (base_manifests unset/empty)
+        for base in _required_base_chain(bm, [top]):
+            if not (bm / base).exists() and base not in missing:
+                missing.append(base)
+    if missing:
+        sys.exit(
+            "error: base_manifests is missing the base-patch chain the compiler's `-bps` requires:\n"
+            + "".join(f"         - {m}\n" for m in missing)
+            + f"       (looked in {bm})\n"
+            "       These unversioned base manifests are what the `_2` patch streams patch onto; without\n"
+            "       them `-bps` fails ('Base patch manifest … does not exist') and the build compiles 0\n"
+            "       local assets (finding 0016). Fix: re-run `openwrath extract-manifests` — it now\n"
+            "       extracts the base-patch chain alongside the `_2` manifests.")
+
+
 def _parse_xml(path, *, tolerant_comments: bool = True, strict: bool = True):
     """Parse an XML file to its root element, with ONE legible failure mode (single source of truth for
     'this source won't parse', invariant 3). stdlib ElementTree rejects a `--` inside an XML `<!-- comment -->`
@@ -1326,6 +1403,11 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
     (a loose-file-layout problem), and what was actually present — instead of the old opaque
     'none of the declared overrides compiled to an asset' that collapsed every cause into one line
     (reported: an env where this fired yet `mod package` succeeded on the same sources)."""
+    # Preflight: `-bps` hard-requires each `_2` patch stream's unversioned base in base_manifests, or
+    # every compile below aborts and this collects 0 (finding 0016). Fail legibly up front (bake + build-local).
+    # (A totally-unset base_manifests is already caught by `_need` in the calling command; skip here then.)
+    if cfg.get("base_manifests"):
+        _check_base_patch_chain(Path(cfg["base_manifests"]))
     to_splice: list = []
     all_iids: set = set()
     uncollected: list = []   # (src_name, declared_id, reason)
@@ -1789,6 +1871,8 @@ def cmd_mod_package(args) -> int:
 
     cfg = read_config()
     _need(cfg, "openwrath", "sdk", "base_manifests", "schema")
+    # Same `-bps` base-chain preflight as bake/build-local (the package compile goes through _compile_cmd too).
+    _check_base_patch_chain(Path(cfg["base_manifests"]))
 
     declared: list[dict] = []
     for src in sources:
@@ -3372,16 +3456,18 @@ def cmd_extract_manifests(args) -> int:
     bigs = sorted(Path(gi).rglob("*.big"))
     if not bigs:
         sys.exit(f"error: no .big archives under {gi} — is the install complete?")
-    done = []
-    for si, stream in enumerate(BASE_STREAMS, 1):
-        member = f"{stream}.manifest"
+
+    def extract_member(member: str, label: str):
+        """Scan every big for `member`, RefPack-decompress if needed, write it into `out`; return the
+        decompressed bytes (or None if no big carries it). ONE extraction path for both the base `_2`
+        streams and their patch bases — the exact big-walk + refpack path this command already used
+        (invariant 3), just driven for more members."""
         hit = None
-        # Scanning each .big's table of contents (repeated per base stream) is the slow part; show a
-        # live scan counter. The scan body prints nothing to stdout, and the bar is closed (context
-        # manager) before the per-stream result line below — so the two never interleave. An early
-        # break on a hit just clears the line; it never paints a false 100% (invariant 5).
-        with Progress(f"extract-manifests [{si}/{len(BASE_STREAMS)}] {stream}",
-                      total=len(bigs), unit="bigs") as scan:
+        # Scanning each .big's table of contents (repeated per member) is the slow part; show a live
+        # scan counter. The scan body prints nothing to stdout, and the bar is closed (context manager)
+        # before the per-member result line below — so the two never interleave. An early break on a hit
+        # just clears the line; it never paints a false 100% (invariant 5).
+        with Progress(f"extract-manifests {label} {member}", total=len(bigs), unit="bigs") as scan:
             for bi, big in enumerate(bigs, 1):
                 scan.set(bi, suffix=big.name)
                 try:
@@ -3389,14 +3475,13 @@ def cmd_extract_manifests(args) -> int:
                 except Exception:
                     continue
                 for nm, foff, fsize in ents:
-                    if os.path.basename(nm.replace("\\", "/")).lower() == member:
+                    if os.path.basename(nm.replace("\\", "/")).lower() == member.lower():
                         hit = (big, foff, fsize)
                         break
                 if hit:
                     break
         if not hit:
-            print(f"  (skipped {stream}: no '{member}' in any .big under the install)")
-            continue
+            return None
         big, foff, fsize = hit
         with open(big, "rb") as f:
             f.seek(foff)
@@ -3404,15 +3489,47 @@ def cmd_extract_manifests(args) -> int:
         if refpack.is_refpack(data):                    # RefPack-compressed in the big (0xFB signature)
             data, _ = refpack.decompress(data)
         (out / member).write_bytes(data)
-        done.append(stream)
         print(f"  extracted {member} ({len(data)} bytes) <- {big.name}")
+        return data
 
-    if not done:
+    # Process a GROWING queue: the base `_2` streams first, then — as each is extracted — the base-patch
+    # chain it patches onto (static_common_2 → static_common, …), followed recursively. Authoring's `-bps`
+    # RECURSIVELY requires that chain; extracting only the `_2` tops left `-bps` unable to resolve the
+    # unversioned base and the build silently compiled 0 local assets (finding 0016). The chain is read
+    # from each extracted manifest's own PATCH references (the RULE, not a hardcoded list — invariant 2).
+    queue = [f"{s}.manifest" for s in BASE_STREAMS]
+    seen = set(queue)
+    done_tops, done_bases, missing_bases = [], [], []
+    i = 0
+    while i < len(queue):
+        member = queue[i]; i += 1
+        is_top = member in {f"{s}.manifest" for s in BASE_STREAMS}
+        data = extract_member(member, f"[{i}/{len(queue)}]")
+        if data is None:
+            if is_top:
+                print(f"  (skipped {member}: not in any .big under the install)")
+            else:
+                # A referenced patch base the compiler WILL need but no big carries — surface it loudly.
+                missing_bases.append(member)
+                print(f"  ⚠ base-patch manifest {member} not found in any .big — `-bps` will fail without it")
+            continue
+        (done_tops if is_top else done_bases).append(member)
+        for base in _manifest_patch_bases(str(out / member)):   # follow its patch chain (recursive via queue)
+            if base not in seen:
+                seen.add(base)
+                queue.append(base)
+
+    if not done_tops:
         sys.exit(f"error: found no base-stream manifests under {gi} "
                  f"(looked for {', '.join(s + '.manifest' for s in BASE_STREAMS)}).")
     cfg["base_manifests"] = str(out)
     write_config(cfg)
-    print(f"\n  ✓ {len(done)} manifest(s) -> {out}")
+    total = len(done_tops) + len(done_bases)
+    print(f"\n  ✓ {total} manifest(s) -> {out}"
+          f"  ({len(done_tops)} base stream(s) + {len(done_bases)} base-patch chain)")
+    if missing_bases:
+        print(f"  ⚠ {len(missing_bases)} referenced base-patch manifest(s) were NOT found: "
+              f"{', '.join(missing_bases)} — authoring (`-bps`) builds will fail; is the install complete?")
     print(f"  config updated: base_manifests = {out}")
     return 0
 

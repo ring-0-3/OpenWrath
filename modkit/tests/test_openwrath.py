@@ -545,6 +545,112 @@ def test_extract_manifests_errors_without_install():
         sb.close()
 
 
+def _fake_manifest_with_refs(path, *, patch_bases=(), refs=()):
+    """A minimal v5 manifest carrying ONLY a referenced-manifest table (no assets): each `patch_bases`
+    name is written with flag byte 2 (a patch base the compiler's `-bps` must find), each `refs` name
+    with flag byte 1 (an ordinary cross-stream reference). Mirrors the on-disk layout Manifest.cs reads
+    (header + N*44 entries + arsz + REFMAN-name-buf + ...); exercises _manifest_patch_bases and the
+    base-chain preflight with no EA data."""
+    rmbuf = bytearray()
+    for nm in patch_bases:
+        rmbuf += bytes([2]) + nm.encode("latin1") + b"\x00"
+    for nm in refs:
+        rmbuf += bytes([1]) + nm.encode("latin1") + b"\x00"
+    h = [0] * 11
+    h[8] = len(rmbuf)                                      # ReferenceManifestNameBufferSize (rmsz)
+    out = bytearray(b"\x00\x01\x05\x00") + struct.pack("<11I", *h)   # n=0 -> entries/arsz empty
+    out += rmbuf                                           # refman-name buffer starts at offset 48
+    Path(path).write_bytes(bytes(out))
+    return path
+
+
+def test_manifest_patch_bases_reads_patch_flag_only():
+    """_manifest_patch_bases returns the PATCH-flagged (flag==2) referenced manifests only — those are
+    exactly what `-bps` recursively requires — and ignores ordinary (flag==1) refs. The RULE is read
+    from the manifest bytes, so it holds for any base stream, not just the sampled ones (invariant 2)."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-refman-"))
+    mf = _fake_manifest_with_refs(tmp / "static_common_2.manifest",
+                                  patch_bases=["static_common.manifest"], refs=["global.manifest"])
+    assert ow._manifest_patch_bases(str(mf)) == ["static_common.manifest"]
+    # a manifest with no patch base (e.g. an unversioned base itself) -> empty
+    base = _fake_manifest_with_refs(tmp / "static_common.manifest", refs=["global.manifest"])
+    assert ow._manifest_patch_bases(str(base)) == []
+    # unreadable / absent -> [] (never raises)
+    assert ow._manifest_patch_bases(str(tmp / "does-not-exist.manifest")) == []
+
+
+def test_base_patch_chain_preflight_catches_missing_base():
+    """finding 0016: a base_manifests dir holding only the `_2` patch tops (as `extract-manifests` used
+    to produce) makes authoring's `-bps` fail and the build silently emit 0 local assets. The preflight
+    must FAIL LEGIBLY — naming the missing unversioned base(s) and pointing at extract-manifests — and
+    must pass once the base-patch chain is present. Game-data-free (synthetic manifests)."""
+    bm = Path(tempfile.mkdtemp(prefix="ow-chain-"))
+    _fake_manifest_with_refs(bm / "static_common_2.manifest", patch_bases=["static_common.manifest"])
+    _fake_manifest_with_refs(bm / "global_common_2.manifest", patch_bases=["global_common.manifest"])
+    # _2 tops only -> the two unversioned bases are the required-but-missing chain
+    assert sorted(ow._required_base_chain(bm, ["static_common_2.manifest", "global_common_2.manifest"])) \
+        == ["global_common.manifest", "static_common.manifest"]
+    raised = False
+    try:
+        ow._check_base_patch_chain(bm)
+    except SystemExit as e:
+        raised = True
+        msg = str(e)
+        assert "static_common.manifest" in msg and "global_common.manifest" in msg
+        assert "extract-manifests" in msg                 # the fix hint, so the user isn't stuck
+    assert raised, "preflight must refuse when the base-patch chain is absent"
+    # add the bases -> preflight passes (no SystemExit)
+    _fake_manifest_with_refs(bm / "static_common.manifest")
+    _fake_manifest_with_refs(bm / "global_common.manifest")
+    ow._check_base_patch_chain(bm)                         # must not raise
+
+
+def test_extract_manifests_pulls_base_patch_chain():
+    """extract-manifests must extract the base-patch CHAIN (the unversioned bases the `_2` streams patch
+    onto), not just the `_2` tops — otherwise `-bps` can't resolve the base (finding 0016). Synthetic
+    BIG4 holding a `_2` manifest that references a patch base + that base; assert BOTH land in the out
+    dir and the preflight on that dir then passes."""
+    sb = Sandbox()
+    try:
+        lay = make_native_steam(sb.home)
+        ow.write_config({"game_install": str(lay["install"])})
+        sc2 = _bytes_of(_fake_manifest_with_refs, patch_bases=["static_common.manifest"],
+                        refs=["global.manifest"])
+        gc2 = _bytes_of(_fake_manifest_with_refs, patch_bases=["global_common.manifest"])
+        ge2 = _bytes_of(_fake_manifest_with_refs, patch_bases=["global_english.manifest"])
+        base_sc = _bytes_of(_fake_manifest_with_refs)     # unversioned base: no further patch base
+        base_gc = _bytes_of(_fake_manifest_with_refs)
+        base_ge = _bytes_of(_fake_manifest_with_refs)
+        big_bytes = make_big({
+            "data\\static_common_2.manifest": refpack_encode_literal(sc2),  # patch top (compressed)
+            "data\\global_common_2.manifest": gc2,
+            "data\\global_english_2.manifest": ge2,
+            "data\\static_common.manifest": base_sc,                        # the base-patch chain
+            "data\\global_common.manifest": base_gc,
+            "data\\global_english.manifest": base_ge,
+        })
+        (lay["install"] / "KANEWRATH.big").write_bytes(big_bytes)
+        out_dir = sb.tmp / "data/openwrath/base-manifests"
+        with _muted():
+            rc = ow.cmd_extract_manifests(argparse.Namespace(out=None))
+        assert rc == 0
+        for m in ("static_common_2.manifest", "global_common_2.manifest", "global_english_2.manifest",
+                  "static_common.manifest", "global_common.manifest", "global_english.manifest"):
+            assert (out_dir / m).exists(), f"extract-manifests did not pull {m}"
+        assert (out_dir / "static_common_2.manifest").read_bytes() == sc2   # refpack round-trip
+        ow._check_base_patch_chain(out_dir)               # the extracted dir satisfies `-bps`
+    finally:
+        sb.close()
+
+
+def _bytes_of(builder, **kw):
+    """Run a path-writing fixture builder into a throwaway file and return the bytes it wrote."""
+    import tempfile as _tf
+    p = Path(_tf.mkdtemp(prefix="ow-mbytes-")) / "m.manifest"
+    builder(p, **kw)
+    return p.read_bytes()
+
+
 def test_default_stringhashes_no_personal_path():
     """The removed baked-in personal path must not reappear: fall back only to the XDG default."""
     sb = Sandbox()
