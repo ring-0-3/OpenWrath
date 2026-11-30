@@ -1050,6 +1050,24 @@ def test_ci_resolve_disk_mirrors_compiler_case_resolution():
     assert ow._ci_resolve_disk(tmp / "globaldata/missing.xml") is None
 
 
+def test_ci_resolve_disk_backtracks_across_case_sibling_dirs():
+    """Two dirs differing only by case (the WSL box: `~/openwrath` = repo, `~/OpenWrath/projects` =
+    projects). The compiler lower-cases the source path to `~/openwrath/projects/...`; a greedy walk
+    commits to the repo dir and misses (→ the source loads EMPTY → 0 local assets). The resolver must
+    backtrack to the `OpenWrath` sibling. Mirrors CaseInsensitivePath.Resolve."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-ci-sibling-"))
+    (tmp / "openwrath" / "Debug").mkdir(parents=True)               # the repo (no projects/)
+    real = tmp / "OpenWrath" / "projects" / "MammothPunch" / "src" / "MammothTankShellWarhead.xml"
+    real.parent.mkdir(parents=True)
+    real.write_text("<AssetDeclaration/>")
+    lowered = Path(str(real).replace(str(tmp) + "/", "").lower())
+    got = ow._ci_resolve_disk(tmp / lowered)
+    assert got is not None and got.resolve() == real.resolve(), got
+    # exact-case sibling still preferred when it resolves fully
+    (tmp / "openwrath" / "projects").mkdir()
+    assert ow._ci_resolve_disk(tmp / "openwrath" / "projects") == tmp / "openwrath" / "projects"
+
+
 def test_diagnose_base_includes_names_stale_build_on_mixed_case_tree():
     """A mixed-case SDK tree whose base file exists ONLY at a different case than the compiler's
     lower-cased lookup is the finding-0042 'silent 0 local assets' trap: `_diagnose_base_includes`

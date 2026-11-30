@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 
 namespace BinaryAssetBuilder.Core.IO
@@ -24,34 +25,59 @@ namespace BinaryAssetBuilder.Core.IO
             {
                 return path;
             }
-            string current = root;
             string[] parts = full.Substring(root.Length)
                 .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string part in parts)
+            return Walk(root, parts, 0) ?? path;
+        }
+
+        // Depth-first over every case-variant of each segment, backtracking on a dead end. A greedy
+        // walk is wrong whenever two directories differ only by case: e.g. ~/openwrath (the repo) and
+        // ~/OpenWrath (the projects dir) — the lowercased ~/openwrath/projects/... would commit to the
+        // repo and then miss. Candidate order is deterministic: the exact-case entry first, then the
+        // other case-insensitive matches in ordinal order. Returns null if no variant resolves fully.
+        private static string Walk(string current, string[] parts, int index)
+        {
+            if (index == parts.Length)
             {
-                string next = Path.Combine(current, part);
-                if (File.Exists(next) || Directory.Exists(next))
+                return current;
+            }
+            string part = parts[index];
+            bool last = index == parts.Length - 1;
+            var candidates = new List<string>();
+            string exact = Path.Combine(current, part);
+            if (Directory.Exists(exact) || (last && File.Exists(exact)))
+            {
+                candidates.Add(exact);
+            }
+            try
+            {
+                var others = new List<string>();
+                foreach (string entry in Directory.EnumerateFileSystemEntries(current))
                 {
-                    current = next;
-                    continue;
-                }
-                string match = null;
-                try
-                {
-                    foreach (string entry in Directory.EnumerateFileSystemEntries(current))
+                    string name = Path.GetFileName(entry);
+                    if (!string.Equals(name, part, StringComparison.Ordinal)
+                        && string.Equals(name, part, StringComparison.OrdinalIgnoreCase)
+                        && (last || Directory.Exists(entry)))
                     {
-                        if (string.Equals(Path.GetFileName(entry), part, StringComparison.OrdinalIgnoreCase))
-                        {
-                            match = entry;
-                            break;
-                        }
+                        others.Add(entry);
                     }
                 }
-                catch { return path; }
-                if (match is null) { return path; }
-                current = match;
+                others.Sort(StringComparer.Ordinal);
+                candidates.AddRange(others);
             }
-            return current;
+            catch
+            {
+                // unreadable directory: only the exact candidate (if any) remains
+            }
+            foreach (string candidate in candidates)
+            {
+                string resolved = Walk(candidate, parts, index + 1);
+                if (resolved != null)
+                {
+                    return resolved;
+                }
+            }
+            return null;
         }
     }
 }

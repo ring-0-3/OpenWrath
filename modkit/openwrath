@@ -1699,33 +1699,39 @@ def _resolve_include_path(val: str, base_dir: Path, sdk: Path) -> Path | None:
 def _ci_resolve_disk(target: Path) -> Path | None:
     """Resolve `target` case-insensitively against the real on-disk entries, segment by segment — the
     Python mirror of the compiler's `CaseInsensitivePath.Resolve` (invariant 3: the SAME rule, a
-    different runtime). Returns the real-cased path if every segment matches a unique on-disk entry,
-    else None. A no-op (one stat) when the exact-case path already exists."""
+    different runtime). Depth-first with backtracking: at each segment try the exact-case entry first,
+    then the other case-insensitive matches in ordinal order, so two dirs differing only by case
+    (`~/openwrath` repo vs `~/OpenWrath` projects) can't strand the walk on the wrong one. Returns the
+    real-cased path, else None. A no-op (one stat) when the exact-case path already exists."""
     target = Path(target)
     if target.exists():
         return target
     anchor = Path(target.anchor) if target.anchor else Path.cwd()
     if not anchor.exists():
         return None
-    cur = anchor
-    rel = target.relative_to(target.anchor) if target.anchor else target
-    for part in rel.parts:
-        nxt = cur / part
-        if nxt.exists():
-            cur = nxt
-            continue
-        found = None
+    parts = (target.relative_to(target.anchor) if target.anchor else target).parts
+
+    def walk(cur: Path, i: int) -> Path | None:
+        if i == len(parts):
+            return cur
+        part, last = parts[i], i == len(parts) - 1
+        cands = []
+        exact = cur / part
+        if exact.is_dir() or (last and exact.exists()):
+            cands.append(exact)
         try:
-            for entry in cur.iterdir():
-                if entry.name.lower() == part.lower():
-                    found = entry
-                    break
+            cands += sorted((e for e in cur.iterdir()
+                             if e.name != part and e.name.lower() == part.lower()
+                             and (last or e.is_dir())), key=lambda e: e.name)
         except OSError:
-            return None
-        if found is None:
-            return None
-        cur = found
-    return cur
+            pass
+        for c in cands:
+            got = walk(c, i + 1)
+            if got is not None:
+                return got
+        return None
+
+    return walk(anchor, 0)
 
 
 def _source_includes(src_path: Path) -> list[str]:
