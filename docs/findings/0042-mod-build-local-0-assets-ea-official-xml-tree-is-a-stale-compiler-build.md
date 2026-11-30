@@ -1,11 +1,22 @@
-# 0042 — `mod build-local` "0 local assets" against the EA-official `--with-xml` tree is a STALE compiler build (not a code bug)
+# 0042 — `mod build-local` "0 local assets" was a case-insensitive path resolver that didn't backtrack across case-sibling dirs
 
-**Status:** ROOT-CAUSED + guarded (2026-11-29). **The compiler fix already exists in HEAD and works.** The user-facing
-failure ("`mod build-local`/`bake` collects 0 local assets, only with EA's official `fetch-sdk --with-xml` XML tree") is
-reproduced **exactly** by running a `BinaryAssetBuilder` build *without* the case-insensitive `<Include>` resolution
-(commit `ee07a16`) — i.e. a **stale / incremental compiler build**. No new compiler change was needed; this finding adds
-a **loud, actionable diagnostic** (the silent 0 is now an explicit "rebuild the compiler" error) + a regression test +
-the WSL doc note.
+> **CORRECTION (2026-11-30):** the original diagnosis below — "a stale/incremental compiler build" — was **WRONG.**
+> An agent run **on the actual failing Windows/WSL box** proved the `ee07a16` case-insensitive resolver *was* built
+> and present, but was itself **buggy**: `CaseInsensitivePath.Resolve` (and its Python twin `_ci_resolve_disk`) walked
+> the path **greedily**, taking the first case-insensitive match per segment with **no backtracking**. The real trigger
+> is **two directories differing only by case** — on that box, the repo at `~/openwrath` and the mod projects at
+> `~/OpenWrath/projects`: the compiler's lower-cased `~/openwrath/projects/…` matched the *repo* dir at `openwrath`,
+> found no `projects` inside it, dead-ended, and returned the broken path → the mod's **own source file** loaded empty →
+> 0 local assets. Fixed in **`a4c7d1a`** (depth-first over case-variants, exact-case first, backtrack on dead end;
+> C# + the Python twin + a regression test). The maintainer's box couldn't reproduce it because it has no case-sibling
+> dir pair — which is exactly why the stale-build theory looked plausible. The diagnostic this finding added is still
+> useful, but its "rebuild the compiler" message is being corrected to also check the project's own source resolves
+> (it was misdirecting). The original (incorrect) analysis is retained below for the record.
+
+**Status:** CORRECTED — real cause was a resolver backtracking bug (fix `a4c7d1a`), not a stale build (2026-11-30).
+~~ROOT-CAUSED + guarded (2026-11-29): the user-facing failure is reproduced *exactly* by a build without the
+case-insensitive `<Include>` resolution (`ee07a16`) — i.e. a stale/incremental compiler build.~~ **Superseded by the
+correction above.** (This finding did add a loud diagnostic + a regression test + the WSL doc note.)
 
 ## Symptom (the user's `--debug` log, after the manifest fix)
 

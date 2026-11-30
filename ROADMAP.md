@@ -391,6 +391,21 @@ never report a stated tier as byte-exact ([verification-blind-spots](docs/design
     shared tolerant `_parse_xml` that, matching the compiler's tolerance, strips comments and retries on a
     `--`-in-comment `ParseError`; a genuinely malformed source still fails but with a named `file:line:col` + hint,
     never a bare stack.
+  - 📋 **Gameplay-mod install on a STEAM-packaged KW install (unproven — frontier).** The working in-game install
+    routes (`mod bake`, `mod build-local`) require a **`static_mod` overlay stream** in the install to splice/assemble
+    into — the layout EA's **standalone 1.3 patch** (`Patch103` / `102texturefix.big`) ships, which is where finding
+    0017's overlay-override mechanism was reverse-engineered and verified in-game. A **Steam-packaged** KW install
+    packages 1.3 differently: gameplay data lives in `Core/1.2/patch2.big` (etc.) with **no `static_mod` overlay**, so
+    `bake`/`build-local` error ("no big provides a complete `static_mod` stream") and have nothing to target.
+    `mod package` *builds* an overlay but does **not** apply in-game on its own (confirmed: in all prior in-game tests
+    only `bake`/`build-local` applied changes — every one on a `Patch103` install). **Net: OpenWrath's gameplay-mod
+    install does not yet work on a Steam-packaged install.** Needs an **on-box** investigation of the Steam install's
+    gameplay-stream layout: which big/stream the engine actually loads, whether it honors the `.version`/`static_mod`
+    overlay mechanism at all or whether the only route is splicing the base stream it loads (e.g. `static_common_2` in
+    `patch2.big`) in place; then make `bake`/`build-local` target that, verified **in-game** (the only oracle — no byte
+    test for "the change shows up"). Interim: the CLI should detect "no `static_mod` overlay (Steam-packaged install?)"
+    and say so clearly instead of a cryptic error. (Surfaced 2026-11-30 on a fresh Steam install; texture-edit
+    in-game — 0030/0031/0034 — was likewise only ever proven on `Patch103`, so it carries the same caveat.)
   - ✅ **One-command mod activate/deactivate (finding [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md)).**
     `openwrath mod activate <name>` / `deactivate [<name> | --all]` back up the pristine master SkuDef
     (`.openwrath-orig`), add/remove exactly the mod's `add-config` line, warn on static-overlay mutual exclusivity
