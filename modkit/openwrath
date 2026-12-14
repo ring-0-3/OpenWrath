@@ -5418,6 +5418,26 @@ def _orig_backup(sku: Path) -> Path:
     return sku.with_name(sku.name + ".openwrath-orig")
 
 
+def _skudef_newline(text: str) -> str:
+    """The SkuDef's OWN newline style. Retail ships a Windows CRLF SkuDef; activate/deactivate must
+    preserve it so the file stays byte-faithful to EA's — a silent CRLF→LF rewrite means the
+    `.openwrath-orig` backup is not pristine and `deactivate --all` can't restore EA's exact bytes
+    (it is a bring-your-own file; invariant 1). Falls back to LF only for a genuinely LF/empty file."""
+    if "\r\n" in text:
+        return "\r\n"
+    if "\r" in text:
+        return "\r"
+    return "\n"
+
+
+def _write_skudef(sku: Path, lines: list, newline: str, trailing: bool) -> None:
+    """Rewrite a SkuDef from its lines, preserving the original newline style + whether it ended
+    with a trailing newline. ``newline=""`` disables Python's universal-newline translation so the
+    embedded ``\\r\\n`` is emitted verbatim (the single place that writes a SkuDef — invariant 3)."""
+    sku.write_text(newline.join(lines) + (newline if trailing else ""),
+                   encoding="utf-8", newline="")
+
+
 def cmd_mod_activate(args) -> int:
     """Activate a built LOCAL mod by adding its `add-config` line to the master SkuDef — the
     papercut the 0030 test did by hand, implemented properly. Backs up the pristine SkuDef on
@@ -5428,16 +5448,34 @@ def cmd_mod_activate(args) -> int:
         sys.exit("error: Kane's Wrath appears to be RUNNING — close it before activate (or --force).")
     sku = _master_skudef(cfg)
     line = _win_mods_skudef_line(name, cfg)
-    text = sku.read_text(encoding="utf-8", errors="replace")
+    # Decode from raw bytes (NOT read_text, which universal-newline-translates CRLF->LF on read and
+    # would hide EA's real line-ending style from _skudef_newline below).
+    text = sku.read_bytes().decode("utf-8", errors="replace")
     orig = _orig_backup(sku)
     if not orig.exists():
         orig.write_bytes(sku.read_bytes())
         print(f"  backed up pristine master SkuDef -> {orig.name}")
+    nl = _skudef_newline(text)                 # preserve EA's CRLF (never silently rewrite to LF)
+    trailing = text.endswith(("\n", "\r"))
     lines = text.splitlines()
     nrm = lambda s: s.strip().lower()
-    if any(nrm(l) == nrm(line) for l in lines):
-        print(f"  already active: {name}")
+    # finding 0017: the overlay's add-config MUST sit ABOVE the Core/Patch configs — that IS the
+    # activation switch's required position. Appending it at the END (after add-search-path/Core)
+    # leaves the engine loading base `static`, so the overlay is SILENTLY never consulted. Target:
+    # right after `set-exe` (the very first add-config), or the very top if there's no set-exe.
+    target = next((i + 1 for i, l in enumerate(lines) if nrm(l).startswith("set-exe")), 0)
+    existing = [i for i, l in enumerate(lines) if nrm(l) == nrm(line)]
+    if existing == [target]:
+        print(f"  already active (correctly placed above Core/Patch): {name}")
         return 0
+    if existing:
+        # A stale occurrence — e.g. a BOTTOM line an older activate appended below Core, where the
+        # engine SILENTLY ignores it (0017). Remove every copy and re-place it at the top, so a
+        # re-activate self-heals a wrongly-positioned line instead of early-returning on it.
+        print(f"  repositioning '{name}' above Core/Patch (was at line(s) "
+              f"{', '.join(str(i + 1) for i in existing)}; a line below Core is silently ignored — 0017)")
+        lines = [l for i, l in enumerate(lines) if i not in set(existing)]
+        target = next((i + 1 for i, l in enumerate(lines) if nrm(l).startswith("set-exe")), 0)
     others = [l for l in lines if "add-config" in l.lower() and "\\mods\\" in l.lower()
               and nrm(l) != nrm(line)]
     if others:
@@ -5445,9 +5483,9 @@ def cmd_mod_activate(args) -> int:
         print("    EXCLUSIVE (finding 0017) — if any below is a static_mod overlay, only one wins:")
         for l in others:
             print(f"      {l.strip()}")
-    new = (text if text.endswith("\n") else text + "\n") + line + "\n"
-    sku.write_text(new, encoding="utf-8")
-    print(f"  ✓ activated '{name}' in {sku.name}")
+    lines.insert(target, line)
+    _write_skudef(sku, lines, nl, trailing)
+    print(f"  ✓ activated '{name}' above Core/Patch in {sku.name} (finding 0017)")
     print("  ⚠ ONLINE SAFETY: a record overlay changes the stream's identity/checksum — it is NOT")
     print("    inherently C&C-Online / replay-safe (finding 0030). Single-player / local / consenting")
     print("    lobby only; this is a MOD target, never a base-game edit.")
@@ -5474,12 +5512,15 @@ def cmd_mod_deactivate(args) -> int:
         sys.exit("error: pass a mod name, or --all to restore the pristine SkuDef.")
     line = _win_mods_skudef_line(name, cfg)
     nrm = lambda s: s.strip().lower()
-    lines = sku.read_text(encoding="utf-8", errors="replace").splitlines()
+    text = sku.read_bytes().decode("utf-8", errors="replace")   # raw: keep CRLF for detection
+    nl = _skudef_newline(text)                 # preserve EA's CRLF (symmetry with activate)
+    trailing = text.endswith(("\n", "\r"))
+    lines = text.splitlines()
     kept = [l for l in lines if nrm(l) != nrm(line)]
     if len(kept) == len(lines):
         print(f"  not active (no line for '{name}'): {sku.name}")
         return 0
-    sku.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    _write_skudef(sku, kept, nl, trailing)
     print(f"  ✓ deactivated '{name}' in {sku.name}")
     return 0
 

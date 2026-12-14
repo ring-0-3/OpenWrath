@@ -1474,6 +1474,88 @@ def test_mod_deactivate_all_restores_pristine_skudef():
         ow.read_config, ow.game_running = saved_rc, saved_gr
 
 
+# A REALISTIC retail SkuDef: Windows CRLF line endings, a `set-exe`, Core + Patch `add-config`s, and
+# a trailing `add-search-path`. Written as raw bytes so the CRLF is exact (read_text would hide it).
+_REALISTIC_SKUDEF = (
+    "mod-game CNC3\r\n"
+    "set-exe RetailExe\\CNC3EP1.exe\r\n"
+    "add-bigs-from GameFilesPathEP1\r\n"
+    "add-config Core\\1.0\\CommandAndConquer3.SkuDef\r\n"
+    "add-config Patch\\1.3\\CNC3EP1_1.3.SkuDef\r\n"
+    "add-search-path .\r\n"
+)
+
+
+def _fake_cfg_with_crlf_skudef(tmp):
+    install = tmp / "install"
+    install.mkdir(parents=True, exist_ok=True)
+    sku = install / "CNC3EP1_english_1.3.SkuDef"
+    sku.write_bytes(_REALISTIC_SKUDEF.encode("utf-8"))      # exact CRLF bytes
+    return {"install_skudef": str(sku), "game_install": str(install)}, sku
+
+
+def _rows(sku):
+    """Decode without newline translation, split on the file's own CRLF, drop the trailing empty."""
+    text = sku.read_bytes().decode("utf-8")
+    rows = text.split("\r\n")
+    return [r for r in rows if r != ""]
+
+
+def test_mod_activate_preserves_crlf_and_places_above_core():
+    """activate on a REAL CRLF SkuDef must (a) insert the overlay add-config right AFTER set-exe and
+    ABOVE every Core/Patch add-config (finding 0017 — a line below Core is silently ignored), and
+    (b) PRESERVE the file's CRLF line endings — a silent CRLF→LF rewrite breaks the pristine backup
+    and `deactivate --all` restore (invariant 1). Also: a STALE line left at the bottom by an older
+    append-style activate is REPOSITIONED to the top, not left where the engine ignores it."""
+    tmp = Path(tempfile.mkdtemp(prefix="ow-crlf-"))
+    cfg, sku = _fake_cfg_with_crlf_skudef(tmp)
+    saved_rc, saved_gr = ow.read_config, ow.game_running
+    ow.read_config = lambda: cfg
+    ow.game_running = lambda: False
+    try:
+        line = ow._win_mods_skudef_line("CRLFMod")
+        with _muted():
+            ow.cmd_mod_activate(argparse.Namespace(name="CRLFMod", force=False))
+
+        raw = sku.read_bytes()
+        # (b) CRLF preserved: there is no bare LF that is not part of a CRLF.
+        assert b"\r\n" in raw, "CRLF present"
+        assert raw.replace(b"\r\n", b"") .count(b"\n") == 0, \
+            "a bare LF leaked in — EA's CRLF was silently rewritten to LF"
+
+        rows = _rows(sku)
+        assert rows.count(line) == 1, ("exactly one overlay line", rows)
+        i_line = rows.index(line)
+        i_exe = next(i for i, r in enumerate(rows) if r.strip().lower().startswith("set-exe"))
+        cores = [i for i, r in enumerate(rows)
+                 if r.strip().lower().startswith("add-config") and i != i_line]
+        # (a) right after set-exe, and above EVERY Core/Patch add-config
+        assert i_line == i_exe + 1, (i_line, i_exe, rows)
+        assert all(i_line < c for c in cores), (i_line, cores, rows)
+
+        # stale bottom line: simulate an older append-style activate, then re-activate.
+        with _muted():
+            ow.cmd_mod_deactivate(argparse.Namespace(name="CRLFMod", all=False, force=False))
+        stale = sku.read_bytes().decode("utf-8")
+        sku.write_bytes((stale + line + "\r\n").encode("utf-8"))   # append at the very bottom
+        assert _rows(sku)[-1] == line, "stale line is at the bottom before re-activate"
+        with _muted():
+            ow.cmd_mod_activate(argparse.Namespace(name="CRLFMod", force=False))
+        rows2 = _rows(sku)
+        assert rows2.count(line) == 1, ("repositioned, not duplicated", rows2)
+        i_exe2 = next(i for i, r in enumerate(rows2) if r.strip().lower().startswith("set-exe"))
+        assert rows2.index(line) == i_exe2 + 1, ("stale bottom line moved to the top", rows2)
+
+        # deactivate also preserves CRLF.
+        with _muted():
+            ow.cmd_mod_deactivate(argparse.Namespace(name="CRLFMod", all=False, force=False))
+        raw2 = sku.read_bytes()
+        assert line not in sku.read_bytes().decode("utf-8"), "deactivate removed the line"
+        assert raw2.replace(b"\r\n", b"").count(b"\n") == 0, "deactivate preserved CRLF"
+    finally:
+        ow.read_config, ow.game_running = saved_rc, saved_gr
+
+
 # --- Priority A/B: host-aware install path + WSL mods_dir resolution ----------------------
 # The make-or-break parity item: an activated mod's add-config line must point where the GAME
 # PROCESS reads its Documents. Linux+Proton runs the game in Wine as `steamuser`; WSL runs it
