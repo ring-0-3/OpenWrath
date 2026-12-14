@@ -846,12 +846,14 @@ def rewrite_collision_box(cap: AssetCapture, center: "Vec3", extent: "Vec3") -> 
 
 
 def rewrite_hierarchy(cap: AssetCapture, pivots: list["Pivot"]) -> AssetCapture:
-    """Return a capture with each ``<Pivot>``'s ``<Translation>``/``<Rotation>`` set from live
-    armature bones (the edited path — stated tier, float32-precision; never byte-exact). The
-    per-pivot transforms are faithful to float32 (finding 0040: the importer now carries each
-    pivot's full rest rotation onto its bone, incl. the roll that was formerly dropped). Name /
-    Parent / FixupMatrix are carried through from the stash; pivots are matched to ``<Pivot>``
-    nodes by order."""
+    """Return a capture with each ``<Pivot>``'s ``Name``/``Parent`` and ``<Translation>``/
+    ``<Rotation>`` set from the readback pivots (the edited path — stated tier, float32-precision;
+    never byte-exact). The per-pivot transforms are faithful to float32 (finding 0040: the importer
+    now carries each pivot's full rest rotation onto its bone, incl. the roll that was formerly
+    dropped). ``Name`` and ``Parent`` are written from the pivot too, so a RENAME / simple REPARENT
+    (finding 0040 / Phase 2b) is reflected — a stale Parent would leave the recomputed local
+    transform referring to the wrong parent (an inconsistent world). FixupMatrix et al. are carried
+    through; pivots are matched to ``<Pivot>`` nodes by order."""
     out_children = []
     idx = 0
     for c in cap.node.children:
@@ -870,7 +872,12 @@ def rewrite_hierarchy(cap: AssetCapture, pivots: list["Pivot"]) -> AssetCapture:
                                                       "Z": _fnum(rz), "W": _fnum(rw)}))
                 else:
                     new_kids.append(sub)  # FixupMatrix et al. carried through
-            out_children.append(Node("Pivot", dict(c.attrib), c.text, new_kids))
+            # Write Name/Parent from the readback pivot so rename/reparent are reflected; for a
+            # transform-only (or no-op) edit these equal the stash values, so it is a no-op there.
+            attrib = dict(c.attrib)
+            attrib["Name"] = p.name
+            attrib["Parent"] = str(p.parent)
+            out_children.append(Node("Pivot", attrib, c.text, new_kids))
         else:
             out_children.append(c)
     node = Node(cap.node.tag, dict(cap.node.attrib), cap.node.text, out_children)

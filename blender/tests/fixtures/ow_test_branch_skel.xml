@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Structural-edit gate (finding 0044/0040 Phase 2b): a BRANCHED skeleton — ROOT with two
+       SIBLING children (LEFT, RIGHT) — so an ORDER-INVERTING reparent (LEFT under RIGHT:
+       parent index 2 >= child index 1) can be tested WITHOUT forming a parent-child cycle (a
+       chain can't, and Blender refuses a cycle). Zero EA content — synthetic. -->
+  <W3DHierarchy id="ow_test_branch_skel">
+    <Pivot Name="ROOT" Parent="-1">
+      <Translation X="0.0" Y="0.0" Z="0.0" />
+      <Rotation X="0.0" Y="0.0" Z="0.0" W="1.0" />
+    </Pivot>
+    <Pivot Name="LEFT" Parent="0">
+      <Translation X="-2.0" Y="0.0" Z="0.0" />
+      <Rotation X="0.0" Y="0.0" Z="0.0" W="1.0" />
+    </Pivot>
+    <Pivot Name="RIGHT" Parent="0">
+      <Translation X="2.0" Y="0.0" Z="0.0" />
+      <Rotation X="0.0" Y="0.0" Z="0.0" W="1.0" />
+    </Pivot>
+  </W3DHierarchy>
+</AssetDeclaration>

@@ -111,9 +111,19 @@ strength: finish what's decidable, then validate the keystone, then the frontier
      oracle to 1e-6 (blended-weight fixture), a re-parented rigid part is reported loudly, and an unmodified bound mesh
      (even after a pose) still exports byte-exact — confirmed at real-data scale (shipped `static_common` graph
      round-trip **60/60** BYTEEXACT). §4 frontier — a faithful **visualisation**, stated-tier; the in-game
-     deform has no byte oracle. **Still 📋:** Phase 2b (edit a bone's *rest* → export a mutually-consistent mesh+skeleton;
-     today the mesh disassembles against the *old* stashed hierarchy) + structural edits (add/remove/reparent, loud-fail
-     the 0040 missing-bone carry-through) + Phase 3 (edited Redeemer deforming in retail 1.3, human eyes).
+     deform has no byte oracle.
+   - ✅ **Skeleton STRUCTURAL edits — rename/reparent faithful, add/remove loud ([0045](docs/findings/0045-blender-skeleton-structural-edits-rename-reparent-faithful-add-remove-loud.md), Phase 2b, 2026-12-15).**
+     The importer stamps each bone with its **pivot index** (stable under rename; survives `.blend` reload, not in the
+     fingerprint); the exporter rebuilds from it instead of matching by name. **Rename** + **simple reparent** (parent
+     kept at a lower index) export faithfully — world rest preserved (6e-8), no pivot renumber so mesh `BoneIndex`/skin
+     ids stay valid; **add/remove/order-inverting reparent** are refused **loudly by name** (they renumber pivots →
+     ripple into every reference — automating that ripple is the next step). Also fixed `rewrite_hierarchy` silently
+     ignoring `Name`/`Parent`. Gate 17 (`test_skeleton_structural_edit.py`); 17/17 blender + 105/105 modkit.
+   - 📋 **Still Phase 2b/3:** automate the add/remove/order-inverting ripple (renumber pivots + remap every `BoneIndex`/
+     skin id); WYSIWYG skinned *preview* under a rest edit (export is already correct; the Armature modifier is identity
+     at rest so the skinned preview is stale — rigid parts already follow); the pose→permanent "apply pose as rest" bake;
+     and Phase 3 (edited Redeemer deforming in retail 1.3, human eyes). **North star:** import → edit mesh/bones/textures
+     → export a working, correct-looking in-game model.
 8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)

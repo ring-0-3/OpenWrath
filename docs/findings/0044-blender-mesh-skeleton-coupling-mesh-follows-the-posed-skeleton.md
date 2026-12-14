@@ -109,8 +109,10 @@ untouched at scale — not only on the synthetic fixture.
   include `parent_bone`, so a re-bind does not flip the container to the stated tier, and the exporter
   still emits the original `BoneIndex`. Honouring it means hashing `parent_bone` into the fingerprint
   and mapping it back to a bone index on export (with its own gate).
-- **Phase 2 structural edits:** add/remove/reparent pivots; `readback_hierarchy` still carries the
-  stash value for a missing/renamed bone instead of failing loud (0040).
+- **Phase 2 structural edits:** add/remove/reparent pivots — **DONE** in
+  [0045](0045-blender-skeleton-structural-edits-rename-reparent-faithful-add-remove-loud.md) (rename +
+  simple reparent faithful; add/remove/order-inverting refused loudly instead of the old silent stash
+  carry-through). Automating the add/remove reference-ripple remains deferred.
 - **Phase 3:** the edited Redeemer deforming naturally in retail 1.3 (the north star).
 
 Verified independently of the change: full suite **16/16**; the pre-existing byte-exact round-trip and

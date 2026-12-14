@@ -46,6 +46,12 @@ STASH_FINGERPRINT = "openwrath_fingerprint"
 # transform so it can tell "unmodified (assembled)" from a genuine user edit.
 ASSEMBLED_KEY = "openwrath_assembled"    # 1 if build_mesh baked bind-pose assembly into verts
 BONE_INDEX_KEY = "openwrath_bone_index"  # the sub-object's bone index used for rigid placement
+# Stamped on each armature BONE: its W3DHierarchy pivot index. A STABLE id that survives a bone
+# rename, so the exporter (scene_reader.readback_hierarchy) can tell a rename / reparent / add /
+# remove apart — matching by NAME silently carried a stale pivot for a renamed/deleted bone
+# (finding 0040 gap, Phase 2b). Not part of fingerprint_hierarchy (which hashes name/parent/matrix),
+# so stamping causes no false 'edited'.
+PIVOT_INDEX_KEY = "openwrath_pivot_index"
 
 
 def stash_capture(idblock, cap) -> None:
@@ -705,6 +711,15 @@ def build_armature(hier: wx.Hierarchy,
     finally:
         bpy.ops.object.mode_set(mode="OBJECT")
         bpy.context.view_layer.objects.active = prev_active
+
+    # Stamp each bone with its pivot INDEX — a stable id that survives a bone rename, so the
+    # exporter can detect add/remove/reparent instead of matching by name and silently carrying a
+    # stale pivot for a renamed/deleted bone (finding 0040 gap, Phase 2b). An ID-property on the
+    # Bone, so it survives a .blend save/reload; not hashed by fingerprint_hierarchy (no false edit).
+    for i in range(len(hier.pivots)):
+        b = arm.bones.get(bone_names[i])
+        if b is not None:
+            b[PIVOT_INDEX_KEY] = i
 
     # Fingerprint the rest skeleton now (bones are populated once edit mode exits), so the
     # exporter can tell an unmodified reload (byte-exact) from an edited armature (stated).

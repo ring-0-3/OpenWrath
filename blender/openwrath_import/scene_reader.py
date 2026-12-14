@@ -396,41 +396,90 @@ def readback_collision_box(empty: bpy.types.Object) -> tuple:
 
 
 def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
-    """Live armature rest bones → ``list[w3x_xml.Pivot]`` aligned to the capture's pivot order
-    (the edited path — stated tier, float32-precision; never byte-exact). Each capture pivot index
-    is matched to the live bone by the importer's ``bone_name_map`` name; a missing/renamed bone
-    keeps the stashed pivot's values.
+    """Live armature rest bones → ``list[w3x_xml.Pivot]`` (the edited path — stated tier,
+    float32-precision; never byte-exact). Rebuilt from the per-bone PIVOT_INDEX stamp the importer
+    stamped (``scene_builder.PIVOT_INDEX_KEY``) — a STABLE id that survives a bone rename — so a
+    structural edit is detected instead of silently mangled (finding 0040 gap, Phase 2b).
 
-    Faithful per pivot to float32 (finding 0040): the inverse used here —
-    ``local = parent.matrix_local⁻¹ @ bone.matrix_local`` then translation + quaternion — recovers
-    the EXACT pivot transform because the importer now carries each pivot's FULL rest rotation onto
-    its bone (``build_armature`` sets ``EditBone.matrix``, not just head/tail; the bone's roll used
-    to default to 0, silently dropping any rotation component that twisted about the bone's own Y
-    axis — up to a 90° error for a pure-Y rotation). So a no-op edit round-trips every UNtouched
-    pivot within ~0.02° (the float32 floor); the decidable guard is
-    ``tests/test_skeleton_roundtrip.py``. ``bone.matrix_local`` is float32, so this stays
-    float32-precision — the edited skeleton is honestly stated-tier, not byte-exact (the UNMODIFIED
-    skeleton stays byte-exact via the verbatim-stash + fingerprint path, not this function).
+    Per-pivot transforms are faithful to float32 (finding 0040): ``local = parent.matrix_local⁻¹ @
+    bone.matrix_local`` then translation + quaternion recovers the exact pivot transform because the
+    importer carries each pivot's FULL rest rotation onto its bone (``build_armature`` sets
+    ``EditBone.matrix``). The decidable guard for the no-op is ``tests/test_skeleton_roundtrip.py``.
 
-    A missing/renamed bone keeps the stashed value (honest: cannot read what is gone); detecting a
-    structural edit (dropped/renamed pivot) and failing loud there is a Phase-2 concern (0040)."""
+    **Structural edits (Phase 2b):**
+      * **rename** — emit the live bone name (the stamp, not the name, keys the pivot), while a bone
+        still carrying the importer's dedup name emits its ORIGINAL stash name (so a ``.NNN`` suffix
+        is never mistaken for a rename). Faithful.
+      * **reparent** keeping the parent at a LOWER pivot index — emit the live parent's index +
+        the transform recomputed relative to it. Faithful (W3D needs parent-before-child; a bone
+        index reference elsewhere is unaffected because indices don't renumber).
+      * **add / remove / order-inverting reparent** — these RENUMBER pivots, which ripples into every
+        mesh ``BoneIndex`` and skin bone id, so they are refused LOUDLY here (never a silent stale
+        pivot). Automating the ripple is a later Phase-2b step.
+    """
     from mathutils import Matrix
     hier = wx.hierarchy_from_capture(cap)
-    names = sb.bone_name_map(hier)  # pivot index -> bone name (as the importer created them)
-    pivots = list(hier.pivots)      # defaults from the stash (carried through on any mismatch)
-    for i, p in enumerate(pivots):
-        bone = arm_data.bones.get(names.get(i, ""))
-        if bone is None:
+    stash = list(hier.pivots)
+    expected = sb.bone_name_map(hier)   # pivot index -> the importer's (deduped) bone name
+    n = len(stash)
+
+    # Index the live bones by their STABLE pivot stamp. A bone with no stamp (or one outside the
+    # stash range, or a duplicate) is one the user ADDED; a stash index with no live bone was REMOVED.
+    live_by_index: dict[int, object] = {}
+    added: list[str] = []
+    for b in arm_data.bones:
+        raw = b.get(sb.PIVOT_INDEX_KEY)
+        idx = int(raw) if raw is not None else None
+        if idx is None or not (0 <= idx < n) or idx in live_by_index:
+            added.append(b.name)
+        else:
+            live_by_index[idx] = b
+
+    errors: list[str] = []
+    for i in range(n):
+        if i not in live_by_index:
+            errors.append(f"pivot[{i}] '{stash[i].name}' (bone '{expected[i]}') was REMOVED")
+    for name in added:
+        errors.append(f"bone '{name}' was ADDED (no stash pivot)")
+
+    out = list(stash)
+    for i in range(n):
+        b = live_by_index.get(i)
+        if b is None:
             continue
-        parent = bone.parent
-        local = (parent.matrix_local.inverted() @ bone.matrix_local) if parent else bone.matrix_local
+        if b.parent is None:
+            pidx = -1
+        else:
+            praw = b.parent.get(sb.PIVOT_INDEX_KEY)
+            pidx = int(praw) if praw is not None else None
+            if pidx is None or not (0 <= pidx < n):
+                errors.append(f"pivot[{i}] '{stash[i].name}' is parented to the ADDED bone "
+                              f"'{b.parent.name}'")
+                continue
+            if pidx >= i:
+                errors.append(f"pivot[{i}] '{stash[i].name}' was re-parented to pivot[{pidx}] "
+                              f"'{expected.get(pidx, '?')}', which breaks W3D's parent-before-child "
+                              f"order (needs pivot renumbering — refused; see below)")
+                continue
+        local = (b.parent.matrix_local.inverted() @ b.matrix_local) if b.parent else b.matrix_local
         t = local.to_translation()
         q = local.to_quaternion()  # (w, x, y, z)
-        pivots[i] = wx.Pivot(name=p.name, parent=p.parent,
-                             translation=(t.x, t.y, t.z),
-                             rotation=(q.x, q.y, q.z, q.w),
-                             fixup=p.fixup)
-    return pivots
+        # Rename: keep the ORIGINAL stash name when the live bone still carries the importer's own
+        # (possibly .NNN-deduped) name — only a genuine rename emits a new name.
+        name = stash[i].name if b.name == expected[i] else b.name
+        out[i] = wx.Pivot(name=name, parent=pidx,
+                          translation=(t.x, t.y, t.z),
+                          rotation=(q.x, q.y, q.z, q.w),
+                          fixup=stash[i].fixup)
+
+    if errors:
+        raise ValueError(
+            "skeleton structural edit cannot be exported faithfully (finding 0040 / Phase 2b):\n  - "
+            + "\n  - ".join(errors)
+            + "\n(add / remove / order-inverting reparent renumber pivots, which ripples into every "
+              "mesh BoneIndex and skin bone id; RENAME and simple REPARENT are supported. Undo the "
+              "structural change — automating the reference ripple is a later step.)")
+    return out
 
 
 def readback_container(coll, cap: wx.AssetCapture) -> list:
