@@ -340,6 +340,32 @@ def live_mesh_geometry(obj: bpy.types.Object) -> wx.MeshGeometry:
 # Per-target export: datablock -> (capture, tier, note)
 # --------------------------------------------------------------------------- #
 
+def rigid_reparent_warning(obj: bpy.types.Object) -> Optional[str]:
+    """Loud, non-silent detection of a rigid sub-object re-bound to a different bone in Blender
+    (finding 0044, Phase 2a). Rigid parts are bone-parented for live coupling, so an author can
+    drag one onto another bone — the viewport follows, but the exporter still emits the ORIGINAL
+    binding (the bone↔sub-object binding lives in the W3DContainer's ``BoneIndex``, carried by the
+    stashed ``BONE_INDEX_KEY``, not in the mesh capture). Honouring a re-bind is Phase 2b; until
+    then this returns a warning string (never silently ignored) when the live ``parent_bone``
+    differs from the binding the importer created. ``None`` when there is no divergence."""
+    if obj.parent_type != "BONE" or not obj.parent_bone:
+        return None
+    arm = obj.parent if (obj.parent is not None and obj.parent.type == "ARMATURE") else None
+    hcap = read_capture(arm.data) if arm is not None else None
+    if hcap is None or hcap.asset_type != "W3DHierarchy":
+        return None
+    names = sb.bone_name_map(wx.hierarchy_from_capture(hcap))  # the importer's own map (invariant 3)
+    idx = int(obj.get(sb.BONE_INDEX_KEY, -1))
+    expected = names.get(idx)
+    if expected is not None and obj.parent_bone != expected:
+        return (f"rigid sub-object '{obj.name}' was re-parented in Blender to bone "
+                f"'{obj.parent_bone}', but it exports with its ORIGINAL binding "
+                f"(BoneIndex {idx} = '{expected}'): re-binding a rigid part to a different bone is "
+                f"NOT YET honoured on export (Phase 2b). The viewport follows the new bone; the "
+                f"exported model does NOT.")
+    return None
+
+
 def export_mesh_object(obj: bpy.types.Object) -> tuple[wx.AssetCapture, str, str]:
     """Export a Blender mesh object to a W3DMesh capture. Returns ``(capture, tier, note)``
     where ``tier`` is ``"byte-exact"`` (unmodified — verbatim stash) or ``"stated"`` (edited —
@@ -348,14 +374,16 @@ def export_mesh_object(obj: bpy.types.Object) -> tuple[wx.AssetCapture, str, str
     if cap is None:
         raise ValueError(f"mesh '{obj.name}' has no OpenWrath stash — it was not imported "
                          f"by this add-on (nothing to export byte-exact).")
+    warn = rigid_reparent_warning(obj)
+    suffix = f" ⚠ {warn}" if warn else ""
     geo = wx.mesh_geometry_from_capture(cap)
     unmodified, reason = compare_mesh_geometry(obj, geo)
     if unmodified:
-        return cap, "byte-exact", "unmodified (verbatim authoring stash)"
+        return cap, "byte-exact", "unmodified (verbatim authoring stash)" + suffix
     edited = wx.rewrite_mesh_geometry(cap, live_mesh_geometry(obj))
     return (edited, "stated",
             f"edited: {reason} — geometry rebuilt from live mesh (derived AABTree/tangents/"
-            f"binormals dropped); NOT byte-exact.")
+            f"binormals dropped); NOT byte-exact." + suffix)
 
 
 def readback_collision_box(empty: bpy.types.Object) -> tuple:

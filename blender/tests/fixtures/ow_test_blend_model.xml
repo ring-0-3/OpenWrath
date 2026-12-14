@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Coupling gate (finding 0044): binds a RIGID sub-object (ow_test_offroot_rigid, reused) and a
+       BLENDED SKINNED sub-object (ow_test_blend_skin — two influence channels, channel-0 != max
+       weight) onto the off-root 'joint' skeleton. One import exercises BOTH bind_mesh_to_armature
+       branches (rigid bone-parent + skinned Armature modifier) and the modifier's weight
+       normalisation/blending. Zero EA content. -->
+  <W3DContainer id="ow_test_blend_model" Hierarchy="ow_test_offroot_skel">
+    <SubObject BoneIndex="1" SubObjectID="rig">
+      <RenderObject><Mesh>ow_test_offroot_rigid</Mesh></RenderObject>
+    </SubObject>
+    <SubObject BoneIndex="0" SubObjectID="skn">
+      <RenderObject><Mesh>ow_test_blend_skin</Mesh></RenderObject>
+    </SubObject>
+  </W3DContainer>
+</AssetDeclaration>

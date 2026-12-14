@@ -223,9 +223,14 @@ by hand:
 
 ## v1 limitations (known, not half-built)
 
-- **No animation — static BIND POSE only.** The model is assembled at its bind pose and bones
-  carry the vertex groups for a future exporter / live-deform tier, but there is no live armature
-  deform or keyframes yet. `W3DAnimation` is still a compressed-channel *byte* pass-through.
+- **Live bone coupling, but no keyframes yet.** The model is assembled at its bind pose and each
+  mesh is **bound to the armature** (finding 0044): a skinned mesh deforms by linear-blend skinning
+  through its bone-named vertex groups when you pose a bone, and a rigid sub-object follows its bone
+  (bone-parented). So you can grab a bone in Pose Mode and watch the mesh follow — a faithful
+  *visualisation* of the skin, **not** the engine's exact in-game deform (that is human-eyes Phase 3,
+  no byte oracle). There are still no keyframes / `W3DAnimation` authoring — that is a compressed-channel
+  *byte* pass-through. The deform is **stated-tier**; the byte-exact export path is untouched by it
+  (the coupling only adds a modifier / bone parent, never bakes `obj.data`).
 - **Rigid placement is byte-exact; skinned placement is STATED-tier.** Each sub-object's
   geometry is baked into model space via the bind pose. A **rigid** part is placed exactly at its
   bone (`worlds[bone] @ v`) — proven. A **skinned** vertex is placed rigidly by its **channel-0

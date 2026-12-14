@@ -102,6 +102,18 @@ strength: finish what's decidable, then validate the keystone, then the frontier
      export that **compiles + validates** (`blender/tests/test_edited_export_compiles.py`). This clears the write-path
      blocker; **the mesh-edit→in-game gate above is still open** (compiling ≠ in-game-accepted) — re-run the in-game
      test with a real edited mesh to close it.
+   - ✅ **Mesh↔skeleton coupling — the mesh FOLLOWS the posed skeleton ([0044](docs/findings/0044-blender-mesh-skeleton-coupling-mesh-follows-the-posed-skeleton.md), Phase 2a, 2026-12-15).**
+     `bind_mesh_to_armature` used to only object-parent the mesh (vertex groups inert); now a skinned mesh gets an
+     **Armature modifier** (LBS deform through its bone-named groups) and a rigid sub-object is **bone-parented** to its
+     bone — so posing a bone moves the mesh. Scene-assembly only; the byte-exact export path is untouched (reads the
+     unevaluated `obj.data`). Decidable gate (`test_mesh_skeleton_coupling.py`, run_tests.sh **16/16**): skin groups ==
+     the source `<BoneInfluences>`, rest == bind, the deform matches an **independent** normalised-LBS / rigid-delta
+     oracle to 1e-6 (blended-weight fixture), a re-parented rigid part is reported loudly, and an unmodified bound mesh
+     (even after a pose) still exports byte-exact — confirmed at real-data scale (shipped `static_common` graph
+     round-trip **60/60** BYTEEXACT). §4 frontier — a faithful **visualisation**, stated-tier; the in-game
+     deform has no byte oracle. **Still 📋:** Phase 2b (edit a bone's *rest* → export a mutually-consistent mesh+skeleton;
+     today the mesh disassembles against the *old* stashed hierarchy) + structural edits (add/remove/reparent, loud-fail
+     the 0040 missing-bone carry-through) + Phase 3 (edited Redeemer deforming in retail 1.3, human eyes).
 8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)

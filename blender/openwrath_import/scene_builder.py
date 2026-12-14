@@ -718,19 +718,74 @@ def build_armature(hier: wx.Hierarchy,
 # Container (HLod) — ties meshes to the armature
 # --------------------------------------------------------------------------- #
 
+def _bone_parent_rigid(mesh_obj: bpy.types.Object,
+                       arm_obj: bpy.types.Object,
+                       bone_name: str) -> bool:
+    """Make a RIGID sub-object rigidly FOLLOW one bone via Blender bone-parenting — no vertex
+    group, no modifier, so the exporter's readback (which keys skin off vertex groups) is left
+    completely untouched (a rigid mesh stays rigid on export; finding 0036). Returns True on
+    success, False (object-parent only) if the bone can't be resolved — an honest degrade.
+
+    Blender parents a bone-parented child to the bone's **tail** in the armature's space, so the
+    naive parent would make the part jump. ``matrix_parent_inverse`` cancels the rest bone-tail
+    transform so the object stays exactly where :func:`_assemble` baked it (model space) at the
+    rest pose. When the bone is **posed**, the tail translation cancels in the pose delta
+    (``posed_tail @ rest_tail⁻¹ == posed_head @ rest_head⁻¹``), so the part follows its bone by
+    the exact rigid delta — the rigid analogue of the skinned Armature-modifier deform. Pure scene
+    assembly (bind-pose placement), no format/byte logic — mirrors :func:`build_collision_box`'s
+    bone placement (invariant 3: one placement idea)."""
+    bone = arm_obj.data.bones.get(bone_name)
+    if bone is None:
+        return False
+    world = mesh_obj.matrix_world.copy()
+    mesh_obj.parent = arm_obj
+    mesh_obj.parent_type = "BONE"
+    mesh_obj.parent_bone = bone_name
+    # bone.matrix_local == the pivot's rest world matrix (head origin, finding 0040); the bone-parent
+    # origin is the TAIL, i.e. + bone.length along the bone's own local Y.
+    tail = bone.matrix_local @ Matrix.Translation(Vector((0.0, bone.length, 0.0)))
+    mesh_obj.matrix_parent_inverse = (arm_obj.matrix_world @ tail).inverted() @ world
+    mesh_obj.matrix_basis = Matrix.Identity(4)
+    return True
+
+
 def bind_mesh_to_armature(mesh_obj: bpy.types.Object,
                           arm_obj: bpy.types.Object,
                           sub: wx.SubObject,
                           bone_names: dict[int, str],
                           worlds: Optional[list[Matrix]] = None) -> None:
-    """Attach an already-assembled mesh to the armature for scene organisation.
+    """Bind an already-assembled mesh to the armature so it **follows the skeleton** when the
+    bones are posed — the live mesh↔skeleton coupling (finding 0044, Phase 2a). The geometry is
+    baked into MODEL space at build time (:func:`_assemble`) and the rest pose equals the bind
+    pose, so this binding is identity at rest (the bind pose is unchanged — the byte-exact export
+    path, which reads the unevaluated ``obj.data``, is not touched by a modifier or a bone parent)
+    and only moves vertices once a bone is actually posed.
 
-    The mesh geometry is baked into MODEL space at build time (:func:`_assemble` —
-    rigid at its bone, skinned blended), so the object sits at identity and needs no
-    object/bone transform here; a simple OBJECT parent keeps the scene tidy. Vertex
-    groups are preserved on skinned meshes for a future exporter / skeletal-deform tier
-    (v1 shows the static bind pose — stated-tier, no animation)."""
-    mesh_obj.parent = arm_obj
+    Two kinds, each the correct Blender idiom for its case:
+
+    * **Skinned** (the importer gave it bone-named vertex groups): an **Armature modifier** bound by
+      vertex group. Blender normalises the per-vertex weights, so at the rest pose every bone term
+      is identity → the mesh sits exactly at its baked bind pose; posing a bone deforms it by
+      standard linear-blend skinning. This is a faithful **visualisation** of the skin, not the
+      engine's exact deform (that is Phase 3, human-eyes, no byte oracle) — stated honestly.
+    * **Rigid** (no influences → no vertex groups): bone-parented to its single sub-object bone via
+      :func:`_bone_parent_rigid`, so it follows that bone rigidly without any vertex group (leaving
+      the exporter's skin readback untouched).
+
+    The mesh object is OBJECT-parented to the armature for scene tidiness in the skinned case; the
+    rigid case uses a BONE parent instead (which implies the object parent)."""
+    if mesh_obj.vertex_groups:
+        # Skinned: real armature deform through the bone-named groups the importer already built.
+        mesh_obj.parent = arm_obj
+        mod = mesh_obj.modifiers.new(name="OpenWrath Armature", type="ARMATURE")
+        mod.object = arm_obj
+        mod.use_vertex_groups = True
+        mod.use_bone_envelopes = False
+        return
+    # Rigid: follow the single sub-object bone by bone-parenting (no groups → export untouched).
+    bone_name = bone_names.get(sub.bone_index)
+    if not (bone_name and _bone_parent_rigid(mesh_obj, arm_obj, bone_name)):
+        mesh_obj.parent = arm_obj  # honest degrade: at least keep the scene parent
 
 
 def build_collision_box(sub: wx.SubObject,
