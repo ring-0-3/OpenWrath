@@ -200,6 +200,42 @@ def test_config_roundtrip():
         sb.close()
 
 
+def test_show_path_accessor():
+    """`openwrath show --path KEY` is the single machine-readable config accessor the gates /
+    dev-env.sh rely on (invariant 3). It must emit ONLY the value on stdout, and exit non-zero
+    (never print a value) for an unknown or unset key."""
+    sb = Sandbox()
+    try:
+        ow.write_config({"base_manifests": "/x/base-manifests", "sdk": "/x/sdk"})
+
+        # a set key -> exactly its value on stdout, rc 0
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ow.cmd_show(argparse.Namespace(path="base_manifests"))
+        assert rc == 0
+        assert buf.getvalue() == "/x/base-manifests\n"  # ONLY the value, no status column
+
+        # an unset key -> rc 1, nothing on stdout
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ow.cmd_show(argparse.Namespace(path="stringhashes"))
+        assert rc == 1 and buf.getvalue() == ""
+
+        # an unknown key -> rc 2, nothing on stdout
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ow.cmd_show(argparse.Namespace(path="no_such_key"))
+        assert rc == 2 and buf.getvalue() == ""
+
+        # no --path -> the human table still prints (regression guard)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ow.cmd_show(argparse.Namespace(path=None))
+        assert rc == 0 and "base_manifests" in buf.getvalue() and "/x/base-manifests" in buf.getvalue()
+    finally:
+        sb.close()
+
+
 def test_detect_native():
     sb = Sandbox()
     try:

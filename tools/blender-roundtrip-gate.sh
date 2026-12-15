@@ -2,8 +2,15 @@
 # blender-roundtrip-gate.sh — the BLENDER EXPORTER round-trip gate (finding 0028; the
 # acceptance test for the Blender exporter, NOT a regression footnote).
 #
+#   tools/blender-roundtrip-gate.sh --stream <name>            [--sample N] [--seed S] ...
 #   tools/blender-roundtrip-gate.sh --from-binary <stream.manifest> [--sample N] [--seed S]
 #                                   [--graph-sample M] [--all] [--mesh-only] [--graph-only]
+#
+# --stream <name> is the one-command form: it extracts + RefPack-decompresses that base stream
+# from YOUR installed game (`openwrath extract-stream`) and gates it. --from-binary takes an
+# already-decompressed <name>.{manifest,bin,relo,imp} dir (what --stream produces, under
+# $XDG_DATA_HOME/openwrath/streams/<name>). base-manifests (-rm) resolve from KW_BASEMANIFESTS
+# or, unset, the modkit config — never a hardcoded path.
 #
 # This is the 0025 re-pack equality gate (tools/mesh-repack-gate.sh) WITH BLENDER INSERTED
 # IN THE LOOP. 0025 proved `decode ∘ packer == shipped`; this proves the added delta —
@@ -25,14 +32,17 @@
 #   * openwrath_import.cli        build_compile_argv (the ONE compile invocation)
 # Covers W3DMesh (incl. its <FXShader> block) AND the graph types W3DContainer /
 # W3DHierarchy / W3DCollisionBox. Buckets are honest (invariant 5). The stream is
-# bring-your-own; its .bin/.relo/.imp siblings must be DECOMPRESSED.
+# bring-your-own; its .bin/.relo/.imp siblings must be DECOMPRESSED — use --stream to do that
+# automatically, or --from-binary on an already-decompressed dir.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BAB="$ROOT/Debug/BinaryAssetBuilder.dll"
 DEC="$ROOT/Debug/bab-decompile.dll"
 SCHEMA="${KW_SCHEMA:-$ROOT/schemas/kw/xsd/CnC3Types.xsd}"
-BM="${KW_BASEMANIFESTS:-$HOME/kw-mod-sdk/base-manifests}"
+# base-manifests: an explicit env override wins (CI); otherwise the modkit config is the ONE
+# authority (invariant 3) — never a stale hardcoded path. Empty if unset -> caught downstream.
+BM="${KW_BASEMANIFESTS:-$("$ROOT/modkit/openwrath" show --path base_manifests 2>/dev/null || true)}"
 RM="$BM/global_common_2.manifest;$BM/static_common_2.manifest;$BM/global_english_2.manifest"
 BLENDER="${BLENDER:-blender}"
 GATE_PY="$ROOT/tools/blender-roundtrip-gate.py"
@@ -40,22 +50,38 @@ DRIVER="$ROOT/tools/blender_roundtrip_driver.py"
 
 source "$ROOT/tools/verify-inputs-preflight.sh" 2>/dev/null && verify_inputs_preflight 2>/dev/null || true
 
-if [[ "${1:-}" != "--from-binary" ]]; then
-  echo "usage: tools/blender-roundtrip-gate.sh --from-binary <stream.manifest> [--sample N] [--seed S] [--graph-sample M] [--all] [--mesh-only] [--graph-only]"; exit 2
-fi
-STREAM_MF="${2:?--from-binary requires a <stream.manifest> path}"; shift 2
+usage() {
+  echo "usage: tools/blender-roundtrip-gate.sh (--from-binary <stream.manifest> | --stream <name>)"
+  echo "         [--sample N] [--seed S] [--graph-sample M] [--all] [--mesh-only] [--graph-only]"
+  echo "  --stream <name>   extract+decompress that base stream from your installed game in ONE step"
+  echo "                    (via 'openwrath extract-stream'), then gate it — e.g. --stream static_common"
+}
+STREAM_MF=""; STREAM_NAME=""
 SAMPLE=40; SEED=42; GRAPH_SAMPLE=20; ALL=0; MESH_ONLY=0; GRAPH_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --from-binary) STREAM_MF="$2"; shift 2;;
+    --stream) STREAM_NAME="$2"; shift 2;;
     --sample) SAMPLE="$2"; shift 2;;
     --seed) SEED="$2"; shift 2;;
     --graph-sample) GRAPH_SAMPLE="$2"; shift 2;;
     --all) ALL=1; shift;;
     --mesh-only) MESH_ONLY=1; shift;;
     --graph-only) GRAPH_ONLY=1; shift;;
+    -h|--help) usage; exit 0;;
     *) echo "  WARN: ignoring unknown arg '$1'"; shift;;
   esac
 done
+if [[ -z "$STREAM_MF" && -z "$STREAM_NAME" ]]; then usage; exit 2; fi
+if [[ -n "$STREAM_NAME" ]]; then
+  # One-command real-data gate: extract+decompress the named base stream from the installed game
+  # (the ONE authority, `openwrath extract-stream`), to a persistent XDG dir reused across runs.
+  STREAM_OUT="${XDG_DATA_HOME:-$HOME/.local/share}/openwrath/streams/$STREAM_NAME"
+  echo "  preparing stream '$STREAM_NAME' (extract + decompress) -> $STREAM_OUT"
+  "$ROOT/modkit/openwrath" extract-stream "$STREAM_NAME" --out "$STREAM_OUT" \
+    || { echo "  ERROR: could not prepare stream '$STREAM_NAME' (is the game install detected?)"; exit 1; }
+  STREAM_MF="$STREAM_OUT/$STREAM_NAME.manifest"
+fi
 [[ -f "$STREAM_MF" ]] || { echo "  ERROR: stream manifest not found: $STREAM_MF"; exit 1; }
 command -v "$BLENDER" >/dev/null 2>&1 || { echo "  ERROR: '$BLENDER' not on PATH (set BLENDER=)"; exit 1; }
 

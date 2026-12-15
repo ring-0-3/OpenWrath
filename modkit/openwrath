@@ -563,8 +563,27 @@ def cmd_detect(_args) -> int:
     return 0
 
 
-def cmd_show(_args) -> int:
+def cmd_show(args) -> int:
     cfg = read_config()
+    # --path KEY: emit ONLY the resolved value to STDOUT, nothing else, so scripts can capture it
+    # (the ONE accessor for config paths — gates/dev-env must not re-derive, invariant 3). All human
+    # chatter stays on STDERR per the stdout-is-machine-output convention.
+    path_key = getattr(args, "path", None)
+    if path_key:
+        known = {k for k, _, _ in SCHEMA}
+        if path_key not in known:
+            print(f"error: unknown config key '{path_key}' (known: {', '.join(sorted(known))})",
+                  file=sys.stderr)
+            return 2
+        if not cfg:
+            print(f"error: no config at {CONFIG_PATH} — run `openwrath detect` first.", file=sys.stderr)
+            return 1
+        val = cfg.get(path_key, "")
+        if not val:
+            print(f"error: config '{path_key}' is unset in {CONFIG_PATH}.", file=sys.stderr)
+            return 1
+        print(val)  # the ONE line of stdout
+        return 0
     if not cfg:
         print(f"no config at {CONFIG_PATH} — run `openwrath detect` first.")
         return 1
@@ -3640,6 +3659,40 @@ def cmd_extract_manifests(args) -> int:
     return 0
 
 
+def cmd_extract_stream(args) -> int:
+    """Extract + RefPack-decompress ALL FOUR buffers of one base stream (`<name>.manifest/.bin/.relo/.imp`)
+    from the installed game's .big archives into a dir — the DECOMPRESSED form the round-trip gates need
+    (`tools/blender-roundtrip-gate.sh --from-binary <dir>/<name>.manifest`). Makes the real-data gate a
+    single command instead of a hand-run bigextract + per-buffer RefPack dance. Reuses the ONE locator
+    (`_locate_stream_big`), the ONE extractor (`ensure_stream_cache`), and the ONE per-buffer decompress
+    rule (`decompress_stream_buffers`, finding 0041) — nothing re-derived (invariant 3). The buffers are
+    the user's own game data, written OUTSIDE any repo. Read-only on the game."""
+    cfg = read_config()
+    if not cfg.get("game_install") and not cfg.get("mods_dir"):
+        sys.exit("error: no game install / mods dir in config — run `openwrath detect` first.")
+    stream = args.name
+    big, label = _locate_stream_big(cfg, stream, getattr(args, "target", None))
+    vlog(f"stream '{stream}' from {big} ({label})")
+    # extract the four RAW buffers (cached by big signature), then decompress each on its own signature
+    src_dir, _hit = ensure_stream_cache(big, stream, label, no_cache=getattr(args, "no_cache", False))
+    exts = ("manifest", "bin", "relo", "imp")
+    bufs = {}
+    for ext in exts:
+        p = src_dir / f"{stream}.{ext}"
+        if not p.exists():
+            sys.exit(f"error: extracted stream is missing {stream}.{ext} (big {big.name} incomplete?).")
+        bufs[ext] = p.read_bytes()
+    dec = decompress_stream_buffers(bufs)
+    out = Path(args.out).expanduser() if args.out else _xdg_data_dir() / "streams" / stream
+    out.mkdir(parents=True, exist_ok=True)
+    for ext in exts:
+        (out / f"{stream}.{ext}").write_bytes(dec[ext])
+    szs = ", ".join(f"{ext} {len(dec[ext]):,}B" for ext in exts)
+    print(f"  ✓ decompressed stream '{stream}' -> {out}\n    ({szs})")
+    print(f"  gate:  tools/blender-roundtrip-gate.sh --from-binary {out / (stream + '.manifest')}")
+    return 0
+
+
 # --- init: guided setup wizard -----------------------------------------------------------
 _BYO_HINTS = {
     "sdk": "provide KanesWrathXMLFiles from your Kane's Wrath Mod SDK (see SETUP.md §2)",
@@ -5542,8 +5595,13 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("detect", parents=[common],
                    help="auto-discover KW install/prefix/mods/SDK + write config")
-    sub.add_parser("show", parents=[common],
-                   help="print the resolved config and flag missing paths")
+    p_show = sub.add_parser("show", parents=[common],
+                            help="print the resolved config and flag missing paths")
+    p_show.add_argument("--path", metavar="KEY",
+                        help="print ONLY this config key's resolved value to stdout (machine-readable, "
+                             "no status column) — e.g. `openwrath show --path base_manifests`; exits "
+                             "non-zero if the key is unknown or unset. The single source of truth for "
+                             "scripts/gates (dev-env.sh, the round-trip gates) — never re-derive a path.")
     ini = sub.add_parser("init", parents=[common],
                          help="guided setup: detect + confirm bring-your-own paths + write config")
     ini.add_argument("--non-interactive", dest="non_interactive", action="store_true",
@@ -5575,6 +5633,14 @@ def main() -> int:
                         help="extract + decompress the base-stream manifests from the installed game")
     em.add_argument("--out", help="output dir (default: $XDG_DATA_HOME/openwrath/base-manifests)")
     em.set_defaults(func=cmd_extract_manifests)
+    es = sub.add_parser("extract-stream", parents=[common],
+                        help="extract + decompress ALL buffers of one base stream (for the round-trip gates)")
+    es.add_argument("name", help="stream name, e.g. static_common (no extension)")
+    es.add_argument("--out", help="output dir (default: $XDG_DATA_HOME/openwrath/streams/<name>)")
+    es.add_argument("--target", help="an installed mod dir to source the stream from (default: base game)")
+    es.add_argument("--no-cache", dest="no_cache", action="store_true",
+                    help="extract to a throwaway temp dir instead of the per-big stream cache")
+    es.set_defaults(func=cmd_extract_stream)
     mod = sub.add_parser("mod", parents=[common],
                          help="build/manage mods").add_subparsers(dest="mcmd", required=True)
     b = mod.add_parser("bake", parents=[common],

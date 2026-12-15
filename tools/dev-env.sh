@@ -61,12 +61,25 @@ fi
 # default silently resolves `-rm` to missing files, which makes the round-trip gates hard-abort
 # with a spurious "INPUT DRIFT" (verify-inputs reports every baselined manifest MISSING) that reads
 # like corruption but is only a path problem.
+# FIRST authority: the modkit config's own resolved `base_manifests` (where `extract-manifests` writes
+# and `openwrath` reads it) — the single source of truth (invariant 3), so dev + CLI never disagree.
 if [ -z "${KW_BASEMANIFESTS:-}" ]; then
-    for _bm in "$HOME/kw-mod-sdk/base-manifests" "$HOME/cnc-kw-sdk/base-manifests" "$HOME/cnc-kw-godmod/base-manifests"; do
+    _cfg_bm="$("$KWT_ROOT/modkit/openwrath" show --path base_manifests 2>/dev/null || true)"
+    if [ -n "$_cfg_bm" ] && [ -d "$_cfg_bm" ] && [ -n "$(ls -A "$_cfg_bm" 2>/dev/null)" ]; then
+        KW_BASEMANIFESTS="$_cfg_bm"
+    fi
+fi
+# Fallback probe (fresh clone / no config yet): known non-empty locations, incl. the extract-manifests
+# default under XDG data. An empty leftover dir must NOT shadow a real one (see note above).
+if [ -z "${KW_BASEMANIFESTS:-}" ]; then
+    for _bm in "${XDG_DATA_HOME:-$HOME/.local/share}/openwrath/base-manifests" \
+               "$HOME/kw-mod-sdk/base-manifests" "$HOME/cnc-kw-sdk/base-manifests" \
+               "$HOME/cnc-kw-godmod/base-manifests"; do
         if [ -d "$_bm" ] && [ -n "$(ls -A "$_bm" 2>/dev/null)" ]; then KW_BASEMANIFESTS="$_bm"; break; fi
     done
 fi
 : "${KW_BASEMANIFESTS:=$HOME/kw-mod-sdk/base-manifests}" # RefPack-decompressed base-stream manifests (-rm)
+unset _cfg_bm 2>/dev/null || true
 : "${KW_SCHEMA_SRC:=}"                                       # dir that CONTAINS kw/xsd/CnC3Types.xsd (for symlink)
 
 # 2) ensure schemas/ exists in the repo (it is git-ignored, so a fresh clone won't have it)

@@ -38,6 +38,22 @@ EXIT_NO_ROOTS = 4     # no BYO roots resolved -> caller should warn and continue
 EXIT_DRIFT = 5        # baseline present and an input differs -> caller should HARD-ABORT
 
 
+def _config_base_manifests():
+    """The modkit config's resolved `base_manifests`, via the ONE accessor (`openwrath show --path`,
+    invariant 3) — never by re-parsing the TOML here. None if the CLI/config is unavailable."""
+    import subprocess
+    ow = REPO / "modkit" / "openwrath"
+    if not ow.exists():
+        return None
+    try:
+        r = subprocess.run([str(ow), "show", "--path", "base_manifests"],
+                           capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    val = r.stdout.strip()
+    return val if (r.returncode == 0 and val) else None
+
+
 def _resolve_roots():
     """(label, base_dir) for each BYO input tree, resolved from env + repo layout. Missing ones are
     skipped with a note -- a partial clean set still gets a partial, honest baseline."""
@@ -58,8 +74,11 @@ def _resolve_roots():
             schema_dir = cand
     if schema_dir and schema_dir.exists():
         roots.append(("schema", schema_dir.resolve()))
-    # Base-stream manifests (RefPack-decompressed), the -rm ground truth.
-    bm = os.environ.get("KW_BASEMANIFESTS")
+    # Base-stream manifests (RefPack-decompressed), the -rm ground truth. Resolve the SAME way the
+    # round-trip gates resolve their `-rm`: an explicit KW_BASEMANIFESTS override wins, else the modkit
+    # config's own `base_manifests` (the single authority — and what the compiler itself uses). Falling
+    # back to the config is what stops a spurious "INPUT DRIFT / all MISSING" when the env isn't exported.
+    bm = os.environ.get("KW_BASEMANIFESTS") or _config_base_manifests()
     if bm and Path(bm).exists():
         roots.append(("base-manifests", Path(bm).resolve()))
     # In-repo base-stream fixtures, if the user keeps them here.

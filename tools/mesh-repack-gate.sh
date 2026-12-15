@@ -25,7 +25,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BAB="$ROOT/Debug/BinaryAssetBuilder.dll"
 DEC="$ROOT/Debug/bab-decompile.dll"
 SCHEMA="${KW_SCHEMA:-$ROOT/schemas/kw/xsd/CnC3Types.xsd}"
-BM="${KW_BASEMANIFESTS:-$HOME/kw-mod-sdk/base-manifests}"
+# base-manifests: an explicit env override wins (CI); otherwise the modkit config is the ONE
+# authority (invariant 3) — never a stale hardcoded path. Empty if unset -> caught downstream.
+BM="${KW_BASEMANIFESTS:-$("$ROOT/modkit/openwrath" show --path base_manifests 2>/dev/null || true)}"
 RM="$BM/global_common_2.manifest;$BM/static_common_2.manifest;$BM/global_english_2.manifest"
 MESH_TYPE="c2b1a262"   # W3DMesh TypeId
 
