@@ -642,6 +642,14 @@ def _mesh_geometry_nodes(geo: "MeshGeometry") -> list[Node]:
         out.append(Node("Vertices", children=[_vec3_node("V", v) for v in chan]))
     for chan in geo.normal_channels:
         out.append(Node("Normals", children=[_vec3_node("N", v) for v in chan]))
+    # Tangents/Binormals: the per-vertex tangent frame a normal-mapped/specular shader needs. EA's
+    # frame is not a plain UV-derived basis, so the exporter never SYNTHESISES it — but when the
+    # edit preserved topology the shipped frame is carried through by source vertex (scene_reader.
+    # _to_bone_local) and we emit it here (schema order: right after Normals, before VertexColors).
+    # Dropping it degenerated the tangent space -> blown-out lighting in-game (the Raider-Buggy test).
+    if geo.tangents and geo.binormals:
+        out.append(Node("Tangents", children=[_vec3_node("T", t) for t in geo.tangents]))
+        out.append(Node("Binormals", children=[_vec3_node("B", b) for b in geo.binormals]))
     # Schema child order is Vertices, Normals, Tangents, Binormals, VertexColors, TexCoords,
     # BoneInfluences, ShadeIndices, Triangles (AssetTypeW3D.xsd complexType "W3DMesh") — so
     # VertexColors MUST precede TexCoords, or the compiler rejects it ("W3DMesh has invalid

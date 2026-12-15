@@ -269,6 +269,32 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
         framed_infl = list(orig_geo.influences)  # legacy (non-split) caller: index-aligned
     framed = replace(live_geo, influences=framed_infl)
 
+    # Carry the shipped per-vertex TANGENT FRAME (<Tangents>/<Binormals>) through by SOURCE vertex,
+    # exactly as influences are carried above. Normal-mapped / specular shaders (e.g. ObjectsNOD.fx,
+    # DiffuseTexture+NormalMap+SpecMap) light in this tangent space; the stated rebuild used to DROP
+    # it, degenerating the tangent basis so the surface lit blown-out white in-game. EA's frame is
+    # NOT a plain UV-derived basis (its binormal is a raw averaged bitangent, not cross(N,T)), so we
+    # do NOT recompute it — we reuse the shipped one. For a topology-preserving edit (scale / move)
+    # the shipped directions stay valid (a uniform scale preserves directions). We emit it ONLY when
+    # EVERY exported vertex maps to a source frame; a mesh with ADDED geometry (a vertex with no
+    # source) gets NO frame (dropped, as before) — never a partial/invalid frame.
+    framed_tan = framed_bin = None
+    if (orig_geo is not None and orig_geo.tangents and orig_geo.binormals
+            and source_index is not None):
+        ft = [None] * live_geo.vertex_count
+        fb = [None] * live_geo.vertex_count
+        all_sourced = True
+        for i in range(live_geo.vertex_count):
+            src = source_index[i]
+            if src is not None and 0 <= src < len(orig_geo.tangents):
+                ft[i] = orig_geo.tangents[src]
+                fb[i] = orig_geo.binormals[src]
+            else:
+                all_sourced = False
+                break
+        if all_sourced:
+            framed_tan, framed_bin = ft, fb
+
     # Emit each vertex's influences with its position-reference bone (slot 0) FIRST, matching the
     # frame the position is disassembled against below — see :func:`_order_reference_first`.
     skinned = any(framed.influences)
@@ -303,6 +329,8 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
         normal_channels=(([new_norm] + list(live_geo.normal_channels[1:]))
                          if new_norm is not None else live_geo.normal_channels),
         influences=reordered,
+        tangents=framed_tan,
+        binormals=framed_bin,
         model_space_positions=model_space,
     )
 
@@ -427,10 +455,13 @@ def export_mesh_object(obj: bpy.types.Object) -> tuple[wx.AssetCapture, str, str
                     "skeleton restructured: skin bone ids remapped to the new pivot order "
                     "(finding 0047) — NOT byte-exact." + suffix)
         return cap, "byte-exact", "unmodified (verbatim authoring stash)" + suffix
-    edited = wx.rewrite_mesh_geometry(cap, live_mesh_geometry(obj))
+    geo = live_mesh_geometry(obj)
+    edited = wx.rewrite_mesh_geometry(cap, geo)
+    tan_note = ("shipped Tangents/Binormals carried through (topology preserved)"
+                if geo.tangents else "Tangents/Binormals dropped (added geometry / none shipped)")
     return (edited, "stated",
-            f"edited: {reason} — geometry rebuilt from live mesh (derived AABTree/tangents/"
-            f"binormals dropped); NOT byte-exact." + suffix)
+            f"edited: {reason} — geometry rebuilt from live mesh (AABTree dropped; {tan_note}); "
+            f"NOT byte-exact." + suffix)
 
 
 def readback_collision_box(empty: bpy.types.Object) -> tuple:
