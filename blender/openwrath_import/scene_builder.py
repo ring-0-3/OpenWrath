@@ -89,14 +89,49 @@ def _fingerprint(parts) -> str:
     return h.hexdigest()
 
 
+def armature_object_for(arm_data):
+    """The armature OBJECT whose ``.data`` is this armature datablock — the POSE lives on the
+    object (``pose.bones[...].matrix`` / ``.matrix_basis``), not on the datablock. OpenWrath imports
+    are 1:1 (one object per imported armature); if the data is shared by several objects the first
+    is used (a §4 frontier, stated-tier path). Returns None if no object uses this data."""
+    for o in bpy.data.objects:
+        if o.type == "ARMATURE" and o.data is arm_data:
+            return o
+    return None
+
+
+def posed_world(arm_data, bone, obj=None) -> Matrix:
+    """A bone's POSED armature-space world matrix (rest · pose) — what the skeleton EDIT currently
+    *is*, so a pose BAKES into the exported hierarchy (pose-driven skeleton editing; the single
+    authority for the pose→world mapping, invariant 3). Falls back to the rest matrix
+    (``matrix_local``) when there is no object/pose bone. At the identity pose ``pose_bone.matrix``
+    equals the rest, so an UNPOSED skeleton reads back exactly as before. Pass ``obj`` to avoid the
+    per-bone object lookup."""
+    if obj is None:
+        obj = armature_object_for(arm_data)
+    if obj is not None:
+        pb = obj.pose.bones.get(bone.name)
+        if pb is not None:
+            return pb.matrix.copy()
+    return bone.matrix_local.copy()
+
+
 def fingerprint_hierarchy(arm_data) -> str:
-    """Canonical state of an armature datablock: each bone's name, parent name, and rest
-    matrix (``matrix_local``, 16 float32). A moved/renamed/re-parented bone changes it."""
+    """Canonical state of an armature datablock: each bone's name, parent name, rest matrix
+    (``matrix_local``, 16 float32), AND its POSE (``matrix_basis``, 16 float32). A moved / renamed /
+    re-parented bone changes it; so does POSING a bone — so a pose is detected as an edit to BAKE
+    into the exported hierarchy (pose-driven editing). The pose basis is the identity when unposed,
+    so a clean import→save→reload keeps the SAME fingerprint (byte-exact preserved)."""
     parts = []
+    obj = armature_object_for(arm_data)
     for b in arm_data.bones:
         parts.append(b.name)
         parts.append(b.parent.name if b.parent else "")
         for row in b.matrix_local:
+            parts.extend(float(x) for x in row)
+        pb = obj.pose.bones.get(b.name) if obj is not None else None
+        basis = pb.matrix_basis if pb is not None else Matrix.Identity(4)
+        for row in basis:
             parts.extend(float(x) for x in row)
     return _fingerprint(parts)
 

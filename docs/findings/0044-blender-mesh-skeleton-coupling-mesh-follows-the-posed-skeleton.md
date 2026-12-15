@@ -101,10 +101,12 @@ untouched at scale — not only on the synthetic fixture.
 
 ## Deferred (out of scope here)
 
-- **Phase 2b:** moving a bone's *rest* and re-exporting both — today the mesh export disassembles
-  against the **old stashed** hierarchy, not the live edited one, so a moved skeleton frames the mesh
-  wrong. Decidable gate: `assemble(exported mesh-local, exported live-skeleton worlds) == Blender
-  model-space`. **Also Phase 2b:** *honouring* a rigid part re-bound to a different bone — Phase 2a
+- **Phase 2b — the skinned preview + pose bake: DONE** in
+  [0046](0046-blender-pose-driven-skeleton-editing-the-pose-bakes-into-the-exported-skeleton.md). A
+  skinned mesh only deforms from a **pose** (the edit-mode rest change is inherently stale), so the
+  exporter now **bakes the pose** into the exported skeleton (`posed_world` + a pose-aware
+  `fingerprint_hierarchy`) — the viewport and the export are the one pose. **Also Phase 2b:**
+  *honouring* a rigid part re-bound to a different bone — Phase 2a
   only **reports** it (`rigid_reparent_warning`); the container's `fingerprint_collection` does not yet
   include `parent_bone`, so a re-bind does not flip the container to the stated tier, and the exporter
   still emits the original `BoneIndex`. Honouring it means hashing `parent_bone` into the fingerprint

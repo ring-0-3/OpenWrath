@@ -119,11 +119,17 @@ strength: finish what's decidable, then validate the keystone, then the frontier
      ids stay valid; **add/remove/order-inverting reparent** are refused **loudly by name** (they renumber pivots →
      ripple into every reference — automating that ripple is the next step). Also fixed `rewrite_hierarchy` silently
      ignoring `Name`/`Parent`. Gate 17 (`test_skeleton_structural_edit.py`); 17/17 blender + 105/105 modkit.
+   - ✅ **Pose-driven skeleton editing — the pose BAKES into the export ([0046](docs/findings/0046-blender-pose-driven-skeleton-editing-the-pose-bakes-into-the-exported-skeleton.md), Phase 2b, 2026-12-15).**
+     A skinned mesh only visibly deforms from a **pose** (the Armature modifier is `pose @ rest⁻¹`, identity at rest; an
+     edit-mode rest change just re-binds → stale), so pose-mode is the WYSIWYG way to reshape a skinned model — and the
+     exporter now bakes it. `scene_builder.posed_world` (rest·pose) feeds `readback_hierarchy`; `fingerprint_hierarchy`
+     hashes each bone's `matrix_basis` so a pose is a stated edit (identity basis unposed → byte-exact preserved). This
+     **merged** the once-separate *skinned preview* and *pose→rest bake* — they are one feature. Gate 18
+     (`test_skeleton_pose_bake.py`): exported pivot worlds == live posed bone worlds (6e-8), idle+mesh byte-exact,
+     reversible; 18/18 blender. (Real-data 60/60 not re-run this session — BYO manifests absent; byte-exact by construction.)
    - 📋 **Still Phase 2b/3:** automate the add/remove/order-inverting ripple (renumber pivots + remap every `BoneIndex`/
-     skin id); WYSIWYG skinned *preview* under a rest edit (export is already correct; the Armature modifier is identity
-     at rest so the skinned preview is stale — rigid parts already follow); the pose→permanent "apply pose as rest" bake;
-     and Phase 3 (edited Redeemer deforming in retail 1.3, human eyes). **North star:** import → edit mesh/bones/textures
-     → export a working, correct-looking in-game model.
+     skin id); and Phase 3 (an edited model deforming correctly in retail 1.3, human eyes). **North star:** import → edit
+     mesh/bones/textures → export a working, correct-looking in-game model.
 8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)

@@ -401,10 +401,14 @@ def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
     stamped (``scene_builder.PIVOT_INDEX_KEY``) — a STABLE id that survives a bone rename — so a
     structural edit is detected instead of silently mangled (finding 0040 gap, Phase 2b).
 
-    Per-pivot transforms are faithful to float32 (finding 0040): ``local = parent.matrix_local⁻¹ @
-    bone.matrix_local`` then translation + quaternion recovers the exact pivot transform because the
-    importer carries each pivot's FULL rest rotation onto its bone (``build_armature`` sets
-    ``EditBone.matrix``). The decidable guard for the no-op is ``tests/test_skeleton_roundtrip.py``.
+    Per-pivot transforms are taken from each bone's POSED armature-space world (``sb.posed_world``:
+    rest · pose), so POSING a bone BAKES into the exported skeleton (pose-driven editing, Phase 2b).
+    ``local = parent_world⁻¹ @ bone_world`` then translation + quaternion recovers the exact pivot
+    transform because the importer carries each pivot's FULL rest rotation onto its bone
+    (``build_armature`` sets ``EditBone.matrix``). At the identity pose ``posed_world == matrix_local``,
+    so an UNPOSED skeleton reads back exactly as the rest (finding 0040), faithful to float32. The
+    decidable guards are ``tests/test_skeleton_roundtrip.py`` (no-op) and
+    ``tests/test_skeleton_pose_bake.py`` (the posed-world bake).
 
     **Structural edits (Phase 2b):**
       * **rename** — emit the live bone name (the stamp, not the name, keys the pivot), while a bone
@@ -422,6 +426,7 @@ def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
     stash = list(hier.pivots)
     expected = sb.bone_name_map(hier)   # pivot index -> the importer's (deduped) bone name
     n = len(stash)
+    arm_obj = sb.armature_object_for(arm_data)  # resolve once; pose lives on the object
 
     # Index the live bones by their STABLE pivot stamp. A bone with no stamp (or one outside the
     # stash range, or a duplicate) is one the user ADDED; a stash index with no live bone was REMOVED.
@@ -461,7 +466,8 @@ def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
                               f"'{expected.get(pidx, '?')}', which breaks W3D's parent-before-child "
                               f"order (needs pivot renumbering — refused; see below)")
                 continue
-        local = (b.parent.matrix_local.inverted() @ b.matrix_local) if b.parent else b.matrix_local
+        wb = sb.posed_world(arm_data, b, arm_obj)
+        local = (sb.posed_world(arm_data, b.parent, arm_obj).inverted() @ wb) if b.parent else wb
         t = local.to_translation()
         q = local.to_quaternion()  # (w, x, y, z)
         # Rename: keep the ORIGINAL stash name when the live bone still carries the importer's own
