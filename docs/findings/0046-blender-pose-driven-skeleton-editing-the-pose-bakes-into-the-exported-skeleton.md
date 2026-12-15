@@ -62,11 +62,15 @@ skinned/rigid **mesh** stays byte-exact under the pose; clearing the pose revert
 - **Verified (decidable, this environment):** pose bakes faithfully into the exported skeleton; idle
   and mesh stay byte-exact; reversible. Full Blender suite 18/18; the fixture-scale byte-exact
   regression (gate 6 unmodified tier, gate 16 mesh-under-pose, gate 18 idle) is green.
-- **NOT re-run this session (honest gap):** the shipped-`static_common` real-data graph round-trip
-  (60/60 byte-exact earlier) — the BYO EA manifests were **absent** from the environment, so the gate
-  could not run. The change is byte-exact-preserving **by construction**: `fingerprint_hierarchy` is
-  the same function at import (stored) and export (live), and an unposed bone appends an identity
-  `matrix_basis` identically on both sides, so stored == live ⇒ byte-exact. Re-run
-  `tools/blender-roundtrip-gate.sh --graph-only` when the BYO inputs are present.
+- **Real-data byte-exact — CONFIRMED (2026-12-15):** the shipped-`static_common` graph round-trip
+  (`tools/blender-roundtrip-gate.sh --from-binary …/static_common.manifest --graph-only --graph-sample
+  20 --seed 42`) is **W3DHierarchy 20/20, W3DCollisionBox 20/20, W3DContainer 20/20 BYTEEXACT** with
+  the pose-aware fingerprint + posed-world readback live. (This is byte-exact-preserving by
+  construction too: `fingerprint_hierarchy` is the same function at import (stored) and export (live),
+  and an unposed bone appends an identity `matrix_basis` identically on both sides ⇒ stored == live.)
+  Stream prep when `base_manifests` holds only manifests: `modkit/lib/bigextract.py <StaticStream.big>
+  "static_common." <dir>` then RefPack-`decompress` the `.manifest`/`.bin`/`.relo` (the `.imp` is
+  uncompressed) — the gate reads the DECOMPRESSED stream; `KW_BASEMANIFESTS` points at the clean
+  manifest dir for `--rm` + the verify-inputs preflight.
 - **NOT proven (frontier):** that the baked skeleton deforms correctly **in-game** (Phase 3). The
   Blender LBS matching the engine's exact skin is the frontier this cannot decide.

@@ -126,7 +126,8 @@ strength: finish what's decidable, then validate the keystone, then the frontier
      hashes each bone's `matrix_basis` so a pose is a stated edit (identity basis unposed → byte-exact preserved). This
      **merged** the once-separate *skinned preview* and *pose→rest bake* — they are one feature. Gate 18
      (`test_skeleton_pose_bake.py`): exported pivot worlds == live posed bone worlds (6e-8), idle+mesh byte-exact,
-     reversible; 18/18 blender. (Real-data 60/60 not re-run this session — BYO manifests absent; byte-exact by construction.)
+     reversible; 18/18 blender. Real-data shipped-`static_common` graph round-trip **RE-CONFIRMED 60/60 BYTEEXACT**
+     (W3DHierarchy/W3DCollisionBox/W3DContainer 20/20 each) with the pose-aware changes live.
    - 📋 **Still Phase 2b/3:** automate the add/remove/order-inverting ripple (renumber pivots + remap every `BoneIndex`/
      skin id); and Phase 3 (an edited model deforming correctly in retail 1.3, human eyes). **North star:** import → edit
      mesh/bones/textures → export a working, correct-looking in-game model.
