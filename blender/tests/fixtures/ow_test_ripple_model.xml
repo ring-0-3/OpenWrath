@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Reference-ripple gate (finding 0047): binds a RIGID sub-object (ow_test_offroot_rigid,
+       reused) to HAND (BoneIndex 2) and a SKINNED sub-object (ow_test_ripple_skin) to ROOT
+       (BoneIndex 0) on ow_test_ripple_skel (ROOT, SPARE[unreferenced], HAND). Removing SPARE
+       renumbers HAND 2->1, so the rigid's container BoneIndex 2->1 AND the skin's HAND bone id
+       2->1 must ripple consistently. Zero EA content. -->
+  <W3DContainer id="ow_test_ripple_model" Hierarchy="ow_test_ripple_skel">
+    <SubObject BoneIndex="2" SubObjectID="rig">
+      <RenderObject><Mesh>ow_test_offroot_rigid</Mesh></RenderObject>
+    </SubObject>
+    <SubObject BoneIndex="0" SubObjectID="skn">
+      <RenderObject><Mesh>ow_test_ripple_skin</Mesh></RenderObject>
+    </SubObject>
+  </W3DContainer>
+</AssetDeclaration>

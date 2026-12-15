@@ -3,24 +3,24 @@
 
     blender --background --python blender/tests/test_skeleton_structural_edit.py
 
-Phase 2b (finding 0040 gap): editing a bone's *transform* round-trips faithfully (gate 15), but a
-STRUCTURAL edit — rename / reparent / add / remove a bone — used to be matched by NAME, so a
-renamed or deleted bone silently kept its stale stashed pivot and an added bone was dropped. The
-importer now stamps each bone with its PIVOT INDEX (a stable id surviving a rename;
-``scene_builder.PIVOT_INDEX_KEY``), and ``scene_reader.readback_hierarchy`` rebuilds from it:
+Phase 2b: editing a bone's *transform* round-trips faithfully (gate 15); this gate proves a
+STRUCTURAL edit of the SKELETON ITSELF round-trips too. The importer stamps each bone with its
+PIVOT INDEX (a stable id surviving a rename; ``scene_builder.PIVOT_INDEX_KEY``), and the exporter
+rebuilds the pivot order from ``scene_builder.plan_pivot_order``:
 
   * RENAME                         -> faithful (emit the live name)
-  * REPARENT keeping parent<child  -> faithful (emit the new parent index + recomputed local;
-                                      the bone's WORLD rest is preserved, and no pivot RENUMBERS so
-                                      every mesh BoneIndex / skin bone id stays valid)
-  * ADD / REMOVE / order-inverting REPARENT -> refused LOUDLY (these renumber pivots, which would
-                                      ripple into every BoneIndex / skin id — never silent)
+  * REPARENT keeping parent<child  -> faithful (new parent index + recomputed local; world preserved)
+  * ADD                            -> faithful (a new pivot appended after its stamped siblings)
+  * REMOVE (unreferenced)          -> faithful (the pivot is dropped, indices compact)
+  * ORDER-INVERTING reparent       -> faithful (the pivots are topologically RE-ORDERED so the new
+                                      parent precedes its child — W3D's parent-before-child rule)
 
-Skeleton authoring is the §4 FRONTIER (no byte oracle). The decidable anchors here: a reparent
-preserves the bone's world rest (assemble the exported pivots and compare), the pivot COUNT and
-index identities are unchanged (no renumber), and the loud-fail NAMES the exact offending bone
-(so it can never be a vacuous raise — the no-op does NOT raise). Zero EA (ow_test_rich_skel:
-ROOT<-SPINE<-ARM).
+Add / remove / reorder RENUMBER pivots, which ripples into every mesh ``BoneIndex`` and skin bone id
+— that cross-datablock remap (and the loud refusal for removing a bone that still has geometry
+bound) is the sibling gate ``test_skeleton_reference_ripple.py`` (finding 0047). This gate is the
+SKELETON-only half. Skeleton authoring is the §4 FRONTIER (no byte oracle); the decidable anchors
+are the reparent's preserved world rest and the correct new pivot order/parents. Zero EA
+(ow_test_rich_skel: ROOT<-SPINE<-ARM; ow_test_branch_skel: ROOT->{LEFT,RIGHT}).
 """
 import os
 import sys
@@ -136,46 +136,57 @@ def gate_reparent_valid(wd):
           f"ARM's world rest is preserved through the reparent (|Δ|max={abs(dworld):.3g})")
 
 
-def _expect_raise(wd, tag, mutate, must_name, fixture=SKEL):
-    arm = _fresh(wd, tag, fixture)
-    mutate(arm)
-    try:
-        owi.export_file(os.path.join(wd, tag + ".xml"), asset_type="W3DHierarchy",
-                        report=lambda m: None)
-        check(False, f"{tag}: expected a LOUD refusal, but export succeeded")
-    except Exception as e:
-        msg = str(e)
-        named = must_name in msg
-        check(named, f"{tag}: refused loudly and NAMES '{must_name}' (msg: {msg.splitlines()[0]})")
-
-
 def gate_add(wd):
-    print("[3] ADD a bone -> loud refusal (would renumber pivots)")
-    def add(arm):
-        def fn(ebs):
-            nb = ebs.new("EXTRA_BONE")
-            nb.head = (0, 0, 0); nb.tail = (0, 0.1, 0)
-        _edit(arm, fn)
-    _expect_raise(wd, "add", add, "EXTRA_BONE")
+    print("[3] ADD a bone -> faithful (new pivot appended after its stamped siblings, parent valid)")
+    arm = _fresh(wd, "add")
+    nm = _names(arm)   # {0:ROOT, 1:SPINE, 2:ARM}
+    def fn(ebs):
+        nb = ebs.new("EXTRA_BONE")
+        nb.head = (0.0, 0.0, 0.0)
+        nb.tail = (0.0, 0.1, 0.0)
+        nb.parent = ebs[nm[0]]   # parent the new bone to ROOT
+    _edit(arm, fn)
+    piv = _export_pivots(wd, "add")
+    names = [p.name for p in piv]
+    check(len(piv) == 4, f"pivot count grew to 4 ({names})")
+    check("EXTRA_BONE" in names, f"the added bone is a NEW pivot ({names})")
+    ei = names.index("EXTRA_BONE")
+    check(piv[ei].parent == 0 and piv[ei].parent < ei,
+          f"added pivot is parented to ROOT(0), parent<child (parent={piv[ei].parent}, idx={ei})")
+    check(names[:3] == ["ROOT", "SPINE", "ARM"] and [piv[i].parent for i in range(3)] == [-1, 0, 1],
+          "the original three pivots keep their order + parents (added bone didn't disturb them)")
 
 
 def gate_remove(wd):
-    print("[4] REMOVE a bone -> loud refusal (would renumber pivots)")
-    def remove(arm):
-        nm = _names(arm)
-        _edit(arm, lambda ebs: ebs.remove(ebs[nm[2]]))  # delete ARM
-    _expect_raise(wd, "remove", remove, "ARM")
+    print("[4] REMOVE an unreferenced bone -> faithful (pivot dropped, indices compact)")
+    arm = _fresh(wd, "remove")
+    nm = _names(arm)
+    _edit(arm, lambda ebs: ebs.remove(ebs[nm[2]]))   # delete ARM (a leaf, nothing bound to it)
+    piv = _export_pivots(wd, "remove")
+    names = [p.name for p in piv]
+    check(len(piv) == 2, f"pivot count dropped to 2 ({names})")
+    check(names == ["ROOT", "SPINE"], f"ARM removed; ROOT/SPINE remain, in order ({names})")
+    check([p.parent for p in piv] == [-1, 0], f"parents stay compact + valid ({[p.parent for p in piv]})")
 
 
 def gate_reparent_inverting(wd):
-    print("[5] ORDER-INVERTING reparent (LEFT(1) under RIGHT(2), branched skel) -> loud refusal")
-    # A chain can't be order-inverted without forming a cycle (which Blender refuses); the branched
-    # fixture has two SIBLINGS, so parenting LEFT(1) under its sibling RIGHT(2) is a legal Blender
-    # edit yet violates W3D's parent<child order -> must be refused loudly.
-    def invert(arm):
-        nm = _names(arm)   # {0:ROOT, 1:LEFT, 2:RIGHT}
-        _edit(arm, lambda ebs: setattr(ebs[nm[1]], "parent", ebs[nm[2]]))
-    _expect_raise(wd, "invert", invert, "LEFT", fixture=BRANCH)
+    print("[5] ORDER-INVERTING reparent (LEFT under RIGHT, branched skel) -> faithful topo reorder")
+    # A chain can't be order-inverted without forming a cycle (Blender refuses); the branched fixture
+    # has two SIBLINGS, so parenting LEFT under RIGHT is legal in Blender yet needs the exporter to
+    # RE-ORDER the pivots (RIGHT before its new child LEFT) to keep W3D's parent-before-child rule.
+    arm = _fresh(wd, "invert", BRANCH)
+    nm = _names(arm)   # {0:ROOT, 1:LEFT, 2:RIGHT}
+    _edit(arm, lambda ebs: setattr(ebs[nm[1]], "parent", ebs[nm[2]]))
+    piv = _export_pivots(wd, "invert")
+    names = [p.name for p in piv]
+    check(len(piv) == 3, f"pivot count unchanged ({names})")
+    check(names.index("RIGHT") < names.index("LEFT"),
+          f"RIGHT was reordered BEFORE its new child LEFT ({names})")
+    li, ri = names.index("LEFT"), names.index("RIGHT")
+    check(piv[li].parent == ri and piv[li].parent < li,
+          f"LEFT is parented to RIGHT, parent<child (parent={piv[li].parent}, idx={li})")
+    check(all(p.parent == -1 or 0 <= p.parent < i for i, p in enumerate(piv)),
+          "every exported pivot keeps parent-before-child")
 
 
 def main():
@@ -198,8 +209,9 @@ def _finish():
     if _fail:
         print(f"SKELETON STRUCTURAL-EDIT GATE FAILED ({len(_fail)} failure(s))")
         return 1
-    print("SKELETON STRUCTURAL-EDIT GATE PASSED — rename + simple reparent faithful (world "
-          "preserved, no renumber); add/remove/order-inverting reparent refused loudly by name.")
+    print("SKELETON STRUCTURAL-EDIT GATE PASSED — rename, reparent, add, remove, and "
+          "order-inverting reparent all round-trip the SKELETON faithfully (correct new pivot "
+          "order + parents; reparent preserves world rest). Reference ripple: see gate 19.")
     return 0
 
 

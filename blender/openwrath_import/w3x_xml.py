@@ -846,41 +846,26 @@ def rewrite_collision_box(cap: AssetCapture, center: "Vec3", extent: "Vec3") -> 
 
 
 def rewrite_hierarchy(cap: AssetCapture, pivots: list["Pivot"]) -> AssetCapture:
-    """Return a capture with each ``<Pivot>``'s ``Name``/``Parent`` and ``<Translation>``/
-    ``<Rotation>`` set from the readback pivots (the edited path — stated tier, float32-precision;
-    never byte-exact). The per-pivot transforms are faithful to float32 (finding 0040: the importer
-    now carries each pivot's full rest rotation onto its bone, incl. the roll that was formerly
-    dropped). ``Name`` and ``Parent`` are written from the pivot too, so a RENAME / simple REPARENT
-    (finding 0040 / Phase 2b) is reflected — a stale Parent would leave the recomputed local
-    transform referring to the wrong parent (an inconsistent world). FixupMatrix et al. are carried
-    through; pivots are matched to ``<Pivot>`` nodes by order."""
-    out_children = []
-    idx = 0
-    for c in cap.node.children:
-        if c.tag == "Pivot" and idx < len(pivots):
-            p = pivots[idx]
-            idx += 1
-            new_kids = []
-            for sub in c.children:
-                if sub.tag == "Translation":
-                    new_kids.append(Node("Translation", {"X": _fnum(p.translation[0]),
-                                                         "Y": _fnum(p.translation[1]),
-                                                         "Z": _fnum(p.translation[2])}))
-                elif sub.tag == "Rotation":
-                    rx, ry, rz, rw = p.rotation
-                    new_kids.append(Node("Rotation", {"X": _fnum(rx), "Y": _fnum(ry),
-                                                      "Z": _fnum(rz), "W": _fnum(rw)}))
-                else:
-                    new_kids.append(sub)  # FixupMatrix et al. carried through
-            # Write Name/Parent from the readback pivot so rename/reparent are reflected; for a
-            # transform-only (or no-op) edit these equal the stash values, so it is a no-op there.
-            attrib = dict(c.attrib)
-            attrib["Name"] = p.name
-            attrib["Parent"] = str(p.parent)
-            out_children.append(Node("Pivot", attrib, c.text, new_kids))
-        else:
-            out_children.append(c)
-    node = Node(cap.node.tag, dict(cap.node.attrib), cap.node.text, out_children)
+    """Build the ``<Pivot>`` list from the readback pivots directly (the edited path — stated tier,
+    float32; never byte-compared). Each pivot's ``Name`` / ``Parent`` / ``<Translation>`` /
+    ``<Rotation>`` / ``<FixupMatrix>`` come straight from the ``Pivot`` dataclass, so a STRUCTURAL
+    edit — add / remove / **reorder** (finding 0047) — is reflected faithfully: the pivot list
+    already carries the new order and indices from ``scene_builder.plan_pivot_order``, so a
+    by-order carry-through from the old nodes (which would mis-pair a reordered list and drop added
+    pivots) is wrong here. Transforms are faithful to float32 (finding 0040 carries each pivot's
+    full rest rotation; 0046 bakes the pose). Any non-``<Pivot>`` children of the W3DHierarchy node
+    are carried through; the node's own id/attributes are preserved."""
+    non_pivot = [c for c in cap.node.children if c.tag != "Pivot"]
+    pivot_nodes = []
+    for p in pivots:
+        rx, ry, rz, rw = p.rotation
+        kids = [Node("Translation", {"X": _fnum(p.translation[0]), "Y": _fnum(p.translation[1]),
+                                     "Z": _fnum(p.translation[2])}),
+                Node("Rotation", {"X": _fnum(rx), "Y": _fnum(ry), "Z": _fnum(rz), "W": _fnum(rw)})]
+        if p.fixup is not None:
+            kids.append(Node("FixupMatrix", {k: _fnum(v) for k, v in zip(_FIXUP_KEYS, p.fixup)}))
+        pivot_nodes.append(Node("Pivot", {"Name": p.name, "Parent": str(p.parent)}, None, kids))
+    node = Node(cap.node.tag, dict(cap.node.attrib), cap.node.text, non_pivot + pivot_nodes)
     return AssetCapture(cap.asset_type, cap.asset_id, node)
 
 

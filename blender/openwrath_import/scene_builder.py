@@ -145,12 +145,23 @@ def fingerprint_collision_box(empty) -> str:
     return _fingerprint(parts)
 
 
+def sub_object_stash(o, key):
+    """Read a sub-object's stash value by key. A MESH keeps STASH_ID / STASH_TYPE on its DATA
+    (``stash_capture`` writes to the mesh datablock), an EMPTY/collision box on the OBJECT itself;
+    the bone index is always on the object. The one place this object-vs-data split is resolved, so
+    the container fingerprint and readback read the SAME value (invariant 3)."""
+    data = getattr(o, "data", None)
+    if data is not None and data.get(key) is not None:
+        return data.get(key)
+    return o.get(key)
+
+
 def fingerprint_collection(coll) -> str:
     """Canonical state of a container collection: its membership + per-object binding
     (object name, OpenWrath bone index, stashed asset id), order-independent. Adding/removing
     an object or rebinding a sub-object changes it."""
     items = sorted(
-        (o.name, int(o.get(BONE_INDEX_KEY, -1)), str(o.get(STASH_ID, "")))
+        (o.name, int(o.get(BONE_INDEX_KEY, -1)), str(sub_object_stash(o, STASH_ID) or ""))
         for o in coll.all_objects
     )
     parts = []
@@ -255,6 +266,79 @@ def bone_name_map(hier: wx.Hierarchy) -> dict[int, str]:
         used.add(name)
         names[i] = name
     return names
+
+
+class PivotPlan:
+    """The plan for the EXPORTED pivot order — the single authority (invariant 3) that lets a
+    STRUCTURAL skeleton edit (add / remove / reorder a bone) ripple consistently into every
+    reference. The skeleton readback, the container ``BoneIndex`` remap, and the skin bone-id remap
+    all consult ONE plan, so they cannot drift into an inconsistent graph.
+
+    Fields:
+      * ``ordered``      — live ``Bone``s in new-index order (parent strictly before child);
+      * ``name_to_new``  — live bone name → its new pivot index;
+      * ``old_to_new``   — original ``PIVOT_INDEX_KEY`` stamp → new index (stamped bones only);
+      * ``removed``      — original stamps with no live bone (a reference to one is refused);
+      * ``added``        — names of live bones with no stamp (new pivots, no inbound references yet);
+      * ``changed``      — the exported order differs from the original (identity) stash order.
+    """
+    __slots__ = ("ordered", "name_to_new", "old_to_new", "removed", "added", "changed", "renumbered")
+
+    def __init__(self, ordered, name_to_new, old_to_new, removed, added):
+        self.ordered = ordered
+        self.name_to_new = name_to_new
+        self.old_to_new = old_to_new
+        self.removed = removed
+        self.added = added
+        # changed: ANY structural diff (drives the skeleton's own stated tier, incl. a pure add).
+        self.changed = bool(removed) or bool(added) or any(o != n for o, n in old_to_new.items())
+        # renumbered: an EXISTING pivot's index moved or was removed — i.e. a reference by index
+        # (container BoneIndex / skin bone id) must be remapped. A pure leaf ADD does NOT renumber
+        # existing pivots (the new bone appends last), so a referencing datablock stays byte-exact.
+        self.renumbered = bool(removed) or any(o != n for o, n in old_to_new.items())
+
+
+def plan_pivot_order(arm_data, stash_count: int) -> "PivotPlan":
+    """Topologically order the LIVE armature bones (parent strictly before child — W3D's rule) and
+    assign new pivot indices. A STABLE sort keyed on (original stamp, name) reproduces an unchanged
+    skeleton's original order EXACTLY (so a no-op export stays byte-exact) and places an ADDED bone
+    (no stamp → +inf) right after its stamped siblings. ``stash_count`` is the original pivot count
+    (so a removed highest-index bone is still detected). Blender forbids a bone cycle, so a valid
+    topological order always exists."""
+    bones = list(arm_data.bones)
+    stamp: dict[str, int] = {}
+    added: list[str] = []
+    for b in bones:
+        raw = b.get(PIVOT_INDEX_KEY)
+        if raw is None:
+            added.append(b.name)
+        else:
+            stamp[b.name] = int(raw)
+
+    emitted: set[str] = set()
+    ordered = []
+    remaining = list(bones)
+    while remaining:
+        avail = [b for b in remaining if (b.parent is None or b.parent.name in emitted)]
+        if not avail:
+            break  # only if a cycle (impossible in Blender); leftover appended defensively below
+        avail.sort(key=lambda b: (stamp.get(b.name, float("inf")), b.name))
+        b = avail[0]
+        ordered.append(b)
+        emitted.add(b.name)
+        remaining.remove(b)
+    ordered.extend(remaining)
+
+    name_to_new = {b.name: i for i, b in enumerate(ordered)}
+    old_to_new: dict[int, int] = {}
+    present: set[int] = set()
+    for i, b in enumerate(ordered):
+        s = stamp.get(b.name)
+        if s is not None:
+            old_to_new[s] = i
+            present.add(s)
+    removed = set(range(stash_count)) - present
+    return PivotPlan(ordered, name_to_new, old_to_new, removed, added)
 
 
 def reference_bone(mesh: wx.MeshGeometry, vi: int, default: int) -> int:

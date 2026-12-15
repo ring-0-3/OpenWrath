@@ -128,9 +128,19 @@ strength: finish what's decidable, then validate the keystone, then the frontier
      (`test_skeleton_pose_bake.py`): exported pivot worlds == live posed bone worlds (6e-8), idle+mesh byte-exact,
      reversible; 18/18 blender. Real-data shipped-`static_common` graph round-trip **RE-CONFIRMED 60/60 BYTEEXACT**
      (W3DHierarchy/W3DCollisionBox/W3DContainer 20/20 each) with the pose-aware changes live.
-   - 📋 **Still Phase 2b/3:** automate the add/remove/order-inverting ripple (renumber pivots + remap every `BoneIndex`/
-     skin id); and Phase 3 (an edited model deforming correctly in retail 1.3, human eyes). **North star:** import → edit
-     mesh/bones/textures → export a working, correct-looking in-game model.
+   - ✅ **Reference-ripple — add/remove/reorder renumber pivots AND remap every reference ([0047](docs/findings/0047-blender-skeleton-reference-ripple-add-remove-reorder-renumber-pivots-and-remap-every-reference.md), Phase 2b, 2026-12-15).**
+     Closes what 0045 deferred. A structural edit renumbers pivots, and W3D references a bone **by index** from three
+     places (hierarchy, container `SubObject BoneIndex`, skin `<BoneInfluences>`). One authority — `scene_builder.plan_pivot_order`
+     → **`PivotPlan`** — is consulted by `readback_hierarchy` (topo order = the renumber), `readback_container` (remap
+     `BoneIndex`; a removed-but-bound bone **refused loudly**) and `_group_name_to_bone_id` (remap skin ids), so the
+     indices can't drift apart; a renumber forces container + skinned mesh to **stated** with remapped refs, a pure leaf
+     **add** keeps them byte-exact. Fixed two latent bugs the stated-container path had never reached (object-vs-data
+     `STASH_ID` read → empty container; un-remapped reference-bone ghost → skin collapse). Gate 19
+     (`test_skeleton_reference_ripple.py`); 19/19 blender; shipped `static_common` round-trip **GREEN** (W3DMesh 40 +
+     Hierarchy/CollisionBox/Container 20 each byte-exact) with the change live.
+   - 📋 **Still Phase 3:** an edited model (mesh + structurally-edited skeleton) deforming correctly in retail 1.3,
+     human eyes (no byte oracle). **North star:** import → edit mesh/bones/textures → export a working, correct-looking
+     in-game model.
 8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)

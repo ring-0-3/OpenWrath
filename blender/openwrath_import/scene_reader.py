@@ -73,19 +73,47 @@ def _expected_positions(obj: bpy.types.Object, geo: wx.MeshGeometry):
     return [tuple(p) for p in positions]
 
 
-def _group_name_to_bone_id(obj: bpy.types.Object) -> dict:
-    """Map each vertex-group NAME back to its bone id, exactly as the importer named them.
+def _pivot_plan_for(arm_data):
+    """The ``scene_builder.PivotPlan`` for an armature datablock's stashed hierarchy, or None if it
+    carries no W3DHierarchy stash. The one place the stash pivot count is read, so every reference
+    remap (skin bone ids, container ``BoneIndex``) and the stated-tier triggers share ONE plan."""
+    hcap = read_capture(arm_data)
+    if hcap is None or hcap.asset_type != "W3DHierarchy":
+        return None
+    return sb.plan_pivot_order(arm_data, len(wx.hierarchy_from_capture(hcap).pivots))
 
-    A standalone mesh import names groups ``bone_<id>`` (parsed directly). A full-model import
-    names them after the armature's pivots (``scene_builder.bone_name_map``), so we rebuild that
-    same map from the parent armature's stashed hierarchy and invert it. Reusing the ONE naming
-    function means the inversion can't drift from how the groups were created."""
+
+def _skeleton_renumbered(arm_data) -> bool:
+    """True when the armature's EXPORTED pivot order differs from the original (a bone was added /
+    removed / reordered). A container's ``BoneIndex`` and a skinned mesh's bone ids reference pivots
+    by index, so a renumber forces those datablocks to the STATED tier with remapped references
+    (finding 0047) even when their own geometry/membership is unchanged."""
+    plan = _pivot_plan_for(arm_data)
+    return plan is not None and plan.renumbered
+
+
+def _group_name_to_bone_id(obj: bpy.types.Object) -> dict:
+    """Map each vertex-group NAME back to its bone id in the EXPORTED pivot order.
+
+    A standalone mesh import names groups ``bone_<id>`` (parsed directly). A full-model import names
+    them after the armature's pivots (``scene_builder.bone_name_map``). We rebuild that same map and
+    compose it with ``plan_pivot_order`` so a structural skeleton edit remaps each skin bone id to
+    the NEW pivot index (finding 0047); a group whose original bone was REMOVED is omitted here, so
+    the caller's "neither a hierarchy bone name…" check refuses it loudly. Reusing the ONE naming
+    function + the ONE plan means the inversion can't drift from how the groups were created."""
     out: dict = {}
     arm = obj.parent if (obj.parent is not None and obj.parent.type == "ARMATURE") else None
-    hcap = read_capture(arm.data) if arm is not None else None
-    if hcap is not None and hcap.asset_type == "W3DHierarchy":
+    if arm is None:
+        return out
+    plan = _pivot_plan_for(arm.data)
+    hcap = read_capture(arm.data)
+    if plan is not None and hcap is not None and hcap.asset_type == "W3DHierarchy":
         for idx, name in sb.bone_name_map(wx.hierarchy_from_capture(hcap)).items():
-            out[name] = idx
+            new = plan.old_to_new.get(idx)
+            if new is not None:            # original pivot name -> its NEW index (removed -> omitted)
+                out[name] = new
+        for name, new in plan.name_to_new.items():
+            out.setdefault(name, new)      # a bone the user ADDED (live name); never overrides above
     return out
 
 
@@ -244,10 +272,20 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
     # Emit each vertex's influences with its position-reference bone (slot 0) FIRST, matching the
     # frame the position is disassembled against below — see :func:`_order_reference_first`.
     skinned = any(framed.influences)
+    # The disassembly FRAME above is driven by the ORIGINAL stash (``framed``/``worlds`` both old-
+    # indexed), so it is correct as-is. But the EMITTED influences (``live_geo.influences``) carry
+    # the RENUMBERED bone ids (``_group_name_to_bone_id`` already remapped them through the plan),
+    # so the reference bone used to order them must be remapped old->new too — otherwise a renumber
+    # leaves ``ref`` naming a stale index, and ``_order_reference_first`` injects a bogus weight-0
+    # ghost for a bone that no longer exists (finding 0047).
+    plan = _pivot_plan_for(arm.data)
+    renumber = plan.old_to_new if (plan is not None and plan.renumbered) else None
     reordered = []
     for i in range(live_geo.vertex_count):
         ref = (sb.reference_bone(framed, i, bone_index)
                if (skinned and framed.influences[i]) else None)
+        if ref is not None and renumber is not None:
+            ref = renumber.get(ref)  # None if that bone was removed -> no reference-first ghost
         reordered.append(_order_reference_first(list(live_geo.influences[i]), ref))
 
     # Capture the assembled MODEL-space positions BEFORE disassembly — the W3D bounding
@@ -379,6 +417,15 @@ def export_mesh_object(obj: bpy.types.Object) -> tuple[wx.AssetCapture, str, str
     geo = wx.mesh_geometry_from_capture(cap)
     unmodified, reason = compare_mesh_geometry(obj, geo)
     if unmodified:
+        # A SKINNED mesh must still go STATED when its skeleton was restructured — its skin
+        # <BoneInfluences> reference pivots by index, which renumber (finding 0047). A RIGID mesh
+        # carries no bone id (its binding is the container's BoneIndex), so it stays byte-exact.
+        arm = obj.parent if (obj.parent is not None and obj.parent.type == "ARMATURE") else None
+        if obj.vertex_groups and arm is not None and _skeleton_renumbered(arm.data):
+            edited = wx.rewrite_mesh_geometry(cap, live_mesh_geometry(obj))
+            return (edited, "stated",
+                    "skeleton restructured: skin bone ids remapped to the new pivot order "
+                    "(finding 0047) — NOT byte-exact." + suffix)
         return cap, "byte-exact", "unmodified (verbatim authoring stash)" + suffix
     edited = wx.rewrite_mesh_geometry(cap, live_mesh_geometry(obj))
     return (edited, "stated",
@@ -396,95 +443,48 @@ def readback_collision_box(empty: bpy.types.Object) -> tuple:
 
 
 def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
-    """Live armature rest bones → ``list[w3x_xml.Pivot]`` (the edited path — stated tier,
-    float32-precision; never byte-exact). Rebuilt from the per-bone PIVOT_INDEX stamp the importer
-    stamped (``scene_builder.PIVOT_INDEX_KEY``) — a STABLE id that survives a bone rename — so a
-    structural edit is detected instead of silently mangled (finding 0040 gap, Phase 2b).
+    """Live armature bones → ``list[w3x_xml.Pivot]`` (the edited path — stated tier, float32; never
+    byte-exact). The exported order comes from ``scene_builder.plan_pivot_order`` — the single
+    authority that topologically re-orders the live bones (parent before child) and assigns new
+    indices, so a STRUCTURAL edit (add / remove / reorder / order-inverting reparent) is handled and
+    ripples consistently into the container ``BoneIndex`` and skin bone ids (finding 0047). An
+    unchanged skeleton reproduces its original order exactly (no-op → byte-exact).
 
     Per-pivot transforms are taken from each bone's POSED armature-space world (``sb.posed_world``:
-    rest · pose), so POSING a bone BAKES into the exported skeleton (pose-driven editing, Phase 2b).
-    ``local = parent_world⁻¹ @ bone_world`` then translation + quaternion recovers the exact pivot
-    transform because the importer carries each pivot's FULL rest rotation onto its bone
-    (``build_armature`` sets ``EditBone.matrix``). At the identity pose ``posed_world == matrix_local``,
-    so an UNPOSED skeleton reads back exactly as the rest (finding 0040), faithful to float32. The
-    decidable guards are ``tests/test_skeleton_roundtrip.py`` (no-op) and
-    ``tests/test_skeleton_pose_bake.py`` (the posed-world bake).
-
-    **Structural edits (Phase 2b):**
-      * **rename** — emit the live bone name (the stamp, not the name, keys the pivot), while a bone
-        still carrying the importer's dedup name emits its ORIGINAL stash name (so a ``.NNN`` suffix
-        is never mistaken for a rename). Faithful.
-      * **reparent** keeping the parent at a LOWER pivot index — emit the live parent's index +
-        the transform recomputed relative to it. Faithful (W3D needs parent-before-child; a bone
-        index reference elsewhere is unaffected because indices don't renumber).
-      * **add / remove / order-inverting reparent** — these RENUMBER pivots, which ripples into every
-        mesh ``BoneIndex`` and skin bone id, so they are refused LOUDLY here (never a silent stale
-        pivot). Automating the ripple is a later Phase-2b step.
+    rest · pose), so POSING a bone BAKES into the exported skeleton (finding 0046); at the identity
+    pose this equals the rest (finding 0040). The per-bone PIVOT_INDEX stamp keys a bone's IDENTITY
+    across a rename, so a renamed bone emits its new name while a bone still carrying the importer's
+    own (possibly ``.NNN``-deduped) name emits its ORIGINAL stash name (a dedup suffix is never a
+    rename); an ADDED bone (no stamp) emits its live name. Guards:
+    ``tests/test_skeleton_roundtrip.py`` (no-op), ``tests/test_skeleton_pose_bake.py`` (pose bake),
+    ``tests/test_skeleton_structural_edit.py`` (rename/reparent/add/remove/reorder of the skeleton),
+    ``tests/test_skeleton_reference_ripple.py`` (the cross-datablock reference ripple).
     """
-    from mathutils import Matrix
     hier = wx.hierarchy_from_capture(cap)
     stash = list(hier.pivots)
-    expected = sb.bone_name_map(hier)   # pivot index -> the importer's (deduped) bone name
-    n = len(stash)
+    expected = sb.bone_name_map(hier)   # original pivot index -> the importer's (deduped) bone name
     arm_obj = sb.armature_object_for(arm_data)  # resolve once; pose lives on the object
+    plan = sb.plan_pivot_order(arm_data, len(stash))
 
-    # Index the live bones by their STABLE pivot stamp. A bone with no stamp (or one outside the
-    # stash range, or a duplicate) is one the user ADDED; a stash index with no live bone was REMOVED.
-    live_by_index: dict[int, object] = {}
-    added: list[str] = []
-    for b in arm_data.bones:
+    out = []
+    for i, b in enumerate(plan.ordered):
         raw = b.get(sb.PIVOT_INDEX_KEY)
-        idx = int(raw) if raw is not None else None
-        if idx is None or not (0 <= idx < n) or idx in live_by_index:
-            added.append(b.name)
-        else:
-            live_by_index[idx] = b
-
-    errors: list[str] = []
-    for i in range(n):
-        if i not in live_by_index:
-            errors.append(f"pivot[{i}] '{stash[i].name}' (bone '{expected[i]}') was REMOVED")
-    for name in added:
-        errors.append(f"bone '{name}' was ADDED (no stash pivot)")
-
-    out = list(stash)
-    for i in range(n):
-        b = live_by_index.get(i)
-        if b is None:
-            continue
-        if b.parent is None:
-            pidx = -1
-        else:
-            praw = b.parent.get(sb.PIVOT_INDEX_KEY)
-            pidx = int(praw) if praw is not None else None
-            if pidx is None or not (0 <= pidx < n):
-                errors.append(f"pivot[{i}] '{stash[i].name}' is parented to the ADDED bone "
-                              f"'{b.parent.name}'")
-                continue
-            if pidx >= i:
-                errors.append(f"pivot[{i}] '{stash[i].name}' was re-parented to pivot[{pidx}] "
-                              f"'{expected.get(pidx, '?')}', which breaks W3D's parent-before-child "
-                              f"order (needs pivot renumbering — refused; see below)")
-                continue
+        stamp = int(raw) if raw is not None else None
+        pidx = -1 if b.parent is None else plan.name_to_new[b.parent.name]  # topo ⇒ pidx < i
         wb = sb.posed_world(arm_data, b, arm_obj)
         local = (sb.posed_world(arm_data, b.parent, arm_obj).inverted() @ wb) if b.parent else wb
         t = local.to_translation()
         q = local.to_quaternion()  # (w, x, y, z)
-        # Rename: keep the ORIGINAL stash name when the live bone still carries the importer's own
-        # (possibly .NNN-deduped) name — only a genuine rename emits a new name.
-        name = stash[i].name if b.name == expected[i] else b.name
-        out[i] = wx.Pivot(name=name, parent=pidx,
-                          translation=(t.x, t.y, t.z),
-                          rotation=(q.x, q.y, q.z, q.w),
-                          fixup=stash[i].fixup)
-
-    if errors:
-        raise ValueError(
-            "skeleton structural edit cannot be exported faithfully (finding 0040 / Phase 2b):\n  - "
-            + "\n  - ".join(errors)
-            + "\n(add / remove / order-inverting reparent renumber pivots, which ripples into every "
-              "mesh BoneIndex and skin bone id; RENAME and simple REPARENT are supported. Undo the "
-              "structural change — automating the reference ripple is a later step.)")
+        if stamp is not None and 0 <= stamp < len(stash):
+            # Known bone: keep the ORIGINAL stash name unless genuinely renamed; carry its FixupMatrix.
+            name = stash[stamp].name if b.name == expected.get(stamp) else b.name
+            fixup = stash[stamp].fixup
+        else:
+            name, fixup = b.name, None   # a bone the user ADDED
+        out.append(wx.Pivot(name=name, parent=pidx,
+                            translation=(t.x, t.y, t.z),
+                            rotation=(q.x, q.y, q.z, q.w),
+                            fixup=fixup))
     return out
 
 
@@ -492,18 +492,39 @@ def readback_container(coll, cap: wx.AssetCapture) -> list:
     """Live collection membership + bindings → ``list[w3x_xml.SubObject]`` (the edited path —
     stated). Only objects that carry an OpenWrath stash (an imported mesh/box) become sub-objects;
     their render kind comes from the stash type and the bone index from the importer's binding."""
+    arm = next((o for o in coll.all_objects
+                if o.type == "ARMATURE" and o.data is not None and o.data.get(sb.STASH_KEY)), None)
+    plan = _pivot_plan_for(arm.data) if arm is not None else None
+
     subs = []
+    errors = []
     for o in coll.all_objects:
-        sid = o.get(sb.STASH_ID)
-        atype = o.get(sb.STASH_TYPE)
+        sid = sb.sub_object_stash(o, sb.STASH_ID)      # a mesh keeps it on its DATA, a box on the obj
+        atype = sb.sub_object_stash(o, sb.STASH_TYPE)
         if not sid or atype not in ("W3DMesh", "W3DCollisionBox"):
             continue
         kind = "Mesh" if atype == "W3DMesh" else "CollisionBox"
-        bone_index = int(o.get(sb.BONE_INDEX_KEY, 0))
+        old_bi = int(o.get(sb.BONE_INDEX_KEY, 0))
+        # Remap the sub-object's BoneIndex into the EXPORTED pivot order (finding 0047). A binding to
+        # a REMOVED bone would orphan the geometry (a dangling BoneIndex the engine can't resolve) —
+        # refused loudly rather than silently re-pointed.
+        if plan is not None:
+            bone_index = plan.old_to_new.get(old_bi)
+            if bone_index is None:
+                errors.append(f"sub-object '{sid}' is bound (BoneIndex {old_bi}) to a bone that was "
+                              f"REMOVED from the skeleton — removing a bone that still has geometry "
+                              f"bound to it would orphan that geometry. Re-bind '{sid}' to a surviving "
+                              f"bone, or keep the bone.")
+                continue
+        else:
+            bone_index = old_bi
         # SubObjectID: the trailing segment of the asset id (e.g. "NU_BUGGY_SKN.EMP" -> "EMP").
         sub_id = sid.split(".", 1)[1] if "." in sid else sid
         subs.append(wx.SubObject(bone_index=bone_index, sub_object_id=sub_id,
                                  render_kind=kind, render_name=sid))
+    if errors:
+        raise ValueError("container cannot be exported faithfully (finding 0047 reference ripple):\n  - "
+                         + "\n  - ".join(errors))
     return subs
 
 
@@ -521,7 +542,16 @@ def export_stash_datablock(idblock, kind: str) -> tuple[wx.AssetCapture, str, st
 
     stored = idblock.get(sb.STASH_FINGERPRINT)
     live = sb.fingerprint_for(cap.asset_type, idblock)
-    if stored is None or live is None or live == stored:
+    unchanged = stored is not None and live is not None and live == stored
+    # A W3DContainer must also go STATED when its skeleton was RESTRUCTURED (add/remove/reorder) —
+    # its sub-objects' BoneIndex references renumber (finding 0047) — even if its own membership and
+    # bindings are unchanged.
+    if unchanged and cap.asset_type == "W3DContainer":
+        arm = next((o for o in idblock.all_objects
+                    if o.type == "ARMATURE" and o.data is not None and o.data.get(sb.STASH_KEY)), None)
+        if arm is not None and _skeleton_renumbered(arm.data):
+            unchanged = False
+    if unchanged:
         return cap, "byte-exact", "unmodified (verbatim authoring stash)"
 
     # Edited — rebuild from the live datablock, stated tier (no byte oracle; never byte-exact).

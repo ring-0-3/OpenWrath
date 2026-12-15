@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AssetDeclaration xmlns="uri:ea.com:eala:asset">
+  <!-- Reference-ripple gate (finding 0047): a SKINNED sub-object weighted to bones 0 (ROOT) and
+       2 (HAND) of ow_test_ripple_skel — deliberately SKIPPING the unreferenced SPARE (bone 1), so
+       removing SPARE must remap the skin's HAND influence from bone 2 to bone 1. Geometry mirrors
+       ow_test_blend_skin. Zero EA content. -->
+  <W3DMesh id="ow_test_ripple_skin" GeometryType="Skin">
+    <Vertices>
+      <V X="-1.0" Y="-2.0" Z="-3.0" />
+      <V X="1.0" Y="-2.0" Z="-3.0" />
+      <V X="1.0" Y="2.0" Z="-3.0" />
+      <V X="-1.0" Y="2.0" Z="-3.0" />
+      <V X="-1.0" Y="-2.0" Z="3.0" />
+      <V X="1.0" Y="-2.0" Z="3.0" />
+      <V X="1.0" Y="2.0" Z="3.0" />
+      <V X="-1.0" Y="2.0" Z="3.0" />
+    </Vertices>
+    <Normals>
+      <N X="-0.5773502691896258" Y="-0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="0.5773502691896258" Y="-0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="0.5773502691896258" Y="0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="0.5773502691896258" Z="-0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="-0.5773502691896258" Z="0.5773502691896258" />
+      <N X="0.5773502691896258" Y="-0.5773502691896258" Z="0.5773502691896258" />
+      <N X="0.5773502691896258" Y="0.5773502691896258" Z="0.5773502691896258" />
+      <N X="-0.5773502691896258" Y="0.5773502691896258" Z="0.5773502691896258" />
+    </Normals>
+    <BoneInfluences>
+      <I Weight="0.7" Bone="2" />
+      <I Weight="0.6" Bone="2" />
+      <I Weight="0.7" Bone="2" />
+      <I Weight="0.6" Bone="2" />
+      <I Weight="0.8" Bone="2" />
+      <I Weight="0.9" Bone="2" />
+      <I Weight="0.8" Bone="2" />
+      <I Weight="0.9" Bone="2" />
+    </BoneInfluences>
+    <BoneInfluences>
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.4" Bone="0" />
+      <I Weight="0.3" Bone="0" />
+      <I Weight="0.4" Bone="0" />
+      <I Weight="0.2" Bone="0" />
+      <I Weight="0.1" Bone="0" />
+      <I Weight="0.2" Bone="0" />
+      <I Weight="0.1" Bone="0" />
+    </BoneInfluences>
+    <Triangles>
+      <T><V>0</V><V>1</V><V>2</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-3.0</Dist></T>
+      <T><V>0</V><V>2</V><V>3</V><Nrm X="0.0" Y="0.0" Z="-1.0" /><Dist>-3.0</Dist></T>
+      <T><V>5</V><V>4</V><V>7</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>3.0</Dist></T>
+      <T><V>5</V><V>7</V><V>6</V><Nrm X="0.0" Y="0.0" Z="1.0" /><Dist>3.0</Dist></T>
+      <T><V>4</V><V>0</V><V>3</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>-1.0</Dist></T>
+      <T><V>4</V><V>3</V><V>7</V><Nrm X="-1.0" Y="0.0" Z="0.0" /><Dist>-1.0</Dist></T>
+      <T><V>1</V><V>5</V><V>6</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>1</V><V>6</V><V>2</V><Nrm X="1.0" Y="0.0" Z="0.0" /><Dist>1.0</Dist></T>
+      <T><V>4</V><V>5</V><V>1</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>-2.0</Dist></T>
+      <T><V>4</V><V>1</V><V>0</V><Nrm X="0.0" Y="-1.0" Z="0.0" /><Dist>-2.0</Dist></T>
+      <T><V>3</V><V>2</V><V>6</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>2.0</Dist></T>
+      <T><V>3</V><V>6</V><V>7</V><Nrm X="0.0" Y="1.0" Z="0.0" /><Dist>2.0</Dist></T>
+    </Triangles>
+  </W3DMesh>
+</AssetDeclaration>
