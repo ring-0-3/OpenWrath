@@ -739,6 +739,85 @@ def _triangle_plane(p0: "Vec3", p1: "Vec3", p2: "Vec3") -> tuple["Vec3", float]:
     return (nx, ny, nz), dist
 
 
+def generate_tangent_frame(positions: list["Vec3"], normals: list["Vec3"],
+                           uvs: list[tuple[float, float]],
+                           triangles: list[tuple[int, int, int]]
+                           ) -> tuple[list["Vec3"], list["Vec3"]]:
+    """A per-vertex tangent frame (``tangents``, ``binormals``) derived from UVs — for NEW geometry
+    that has no shipped frame to carry (scene_reader._to_bone_local; the carry path of finding 0048
+    keeps EA's exact frame when the topology is preserved). EA's own frame is not UV-derivable, so
+    this is NEVER used to reproduce shipped geometry — only to give authored verts a VALID basis so a
+    normal-mapped/specular shader lights them instead of blowing out (finding 0039's open half).
+
+    Standard Lengyel accumulation: per triangle, the tangent points along +U and the bitangent along
+    +V in the triangle's plane; accumulate per vertex, then Gram-Schmidt the tangent against the
+    (authored) vertex normal and take the binormal as ``N×T`` with the accumulated-bitangent
+    handedness. Inputs and outputs are in ONE space (the exporter calls it with the final bone-local
+    ``<Vertices>``/``<Normals>``), so the frame is consistent with what W3D stores — no transform. It
+    is a standard frame, self-consistent for a normal map authored in the same (e.g. Blender) space;
+    matching a specific baker's mikktspace split exactly is a later refinement, not needed to stop
+    the blow-out. Degenerate UV/area triangles are skipped; a vertex left without a tangent gets an
+    arbitrary basis perpendicular to its normal (harmless — such a vertex has no UV gradient anyway)."""
+    n = len(positions)
+    tan = [[0.0, 0.0, 0.0] for _ in range(n)]
+    bit = [[0.0, 0.0, 0.0] for _ in range(n)]
+    for (a, b, c) in triangles:
+        if a >= n or b >= n or c >= n or a >= len(uvs) or b >= len(uvs) or c >= len(uvs):
+            continue
+        pa, pb, pc = positions[a], positions[b], positions[c]
+        e1 = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
+        e2 = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
+        (ua, va), (ub, vb), (uc, vc) = uvs[a], uvs[b], uvs[c]
+        du1, dv1 = ub - ua, vb - va
+        du2, dv2 = uc - ua, vc - va
+        d = du1 * dv2 - du2 * dv1
+        if abs(d) < 1e-12:
+            continue
+        r = 1.0 / d
+        td = ((e1[0] * dv2 - e2[0] * dv1) * r, (e1[1] * dv2 - e2[1] * dv1) * r,
+              (e1[2] * dv2 - e2[2] * dv1) * r)
+        bd = ((e2[0] * du1 - e1[0] * du2) * r, (e2[1] * du1 - e1[1] * du2) * r,
+              (e2[2] * du1 - e1[2] * du2) * r)
+        for i in (a, b, c):
+            tan[i][0] += td[0]; tan[i][1] += td[1]; tan[i][2] += td[2]
+            bit[i][0] += bd[0]; bit[i][1] += bd[1]; bit[i][2] += bd[2]
+
+    def _perp(nx, ny, nz):  # any unit vector perpendicular to N (for a UV-less vertex)
+        ax, ay, az = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+        px, py, pz = (ny * az - nz * ay, nz * ax - nx * az, nx * ay - ny * ax)
+        pl = (px * px + py * py + pz * pz) ** 0.5 or 1.0
+        return (px / pl, py / pl, pz / pl)
+
+    tangents: list[Vec3] = []
+    binormals: list[Vec3] = []
+    for i in range(n):
+        nx, ny, nz = normals[i]
+        # Normalise the vertex normal first: a shipped mesh can carry non-unit (even zero-length)
+        # normals, and a non-unit N neither fully removes the normal component in Gram-Schmidt nor
+        # gives a unit binormal (|N×T| = |N|). A zero normal has no surface -> fall back to +Z.
+        nl = (nx * nx + ny * ny + nz * nz) ** 0.5
+        if nl < 1e-9:
+            nx, ny, nz = 0.0, 0.0, 1.0
+        else:
+            nx, ny, nz = nx / nl, ny / nl, nz / nl
+        tx, ty, tz = tan[i]
+        # Gram-Schmidt: remove the normal component, then normalise.
+        ndt = nx * tx + ny * ty + nz * tz
+        tx, ty, tz = tx - nx * ndt, ty - ny * ndt, tz - nz * ndt
+        tl = (tx * tx + ty * ty + tz * tz) ** 0.5
+        if tl < 1e-9:
+            tx, ty, tz = _perp(nx, ny, nz)
+        else:
+            tx, ty, tz = tx / tl, ty / tl, tz / tl
+        # binormal = N×T, signed by the accumulated bitangent's handedness.
+        bx, by, bz = (ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx)
+        if (bx * bit[i][0] + by * bit[i][1] + bz * bit[i][2]) < 0.0:
+            bx, by, bz = -bx, -by, -bz
+        tangents.append((tx, ty, tz))
+        binormals.append((bx, by, bz))
+    return tangents, binormals
+
+
 def _bounds_nodes(positions: list["Vec3"]) -> tuple[Node, Node]:
     """Compute a ``<BoundingBox>`` (axis-aligned Min/Max) and a ``<BoundingSphere>``
     (Center + Radius) that CONTAIN every point in ``positions`` — the EDITED-path bounds.

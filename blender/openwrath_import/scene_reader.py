@@ -211,6 +211,44 @@ def _order_reference_first(infl: list, ref: Optional[int]) -> list:
     return head + tail
 
 
+def _carry_or_generate_tangents(orig_geo, positions, normals, uv_channels, triangles, source_index):
+    """The per-vertex tangent frame (``tangents``, ``binormals``) for a STATED mesh export, in the
+    SAME frame as ``positions``/``normals``. The single authority for the carry-vs-generate-vs-drop
+    decision, shared by the assembled and standalone export paths (invariant 3). Returns
+    ``(None, None)`` to drop.
+
+    * A mesh that **shipped no** tangent frame gets **none** — we never invent one the shader did not
+      want.
+    * **Topology preserved** (every exported vertex maps to a source) → **carry** the shipped frame by
+      source vertex: EA's frame is not UV-derivable, so reuse is more faithful than recompute
+      (finding 0048).
+    * **Geometry added** (a vertex has no source) → **generate** a valid UV-aligned frame
+      (``w3x_xml.generate_tangent_frame``), so authored geometry lights correctly instead of blowing
+      out (finding 0039's open half)."""
+    if orig_geo is None or not orig_geo.tangents or not orig_geo.binormals:
+        return None, None
+    n = len(positions)
+    if source_index is not None:
+        ft = [None] * n
+        fb = [None] * n
+        all_sourced = True
+        for i in range(n):
+            src = source_index[i]
+            if src is not None and 0 <= src < len(orig_geo.tangents):
+                ft[i] = orig_geo.tangents[src]
+                fb[i] = orig_geo.binormals[src]
+            else:
+                all_sourced = False
+                break
+        if all_sourced:
+            return ft, fb
+    elif len(orig_geo.tangents) == n and len(orig_geo.binormals) == n:
+        return list(orig_geo.tangents), list(orig_geo.binormals)  # legacy (non-split) index-aligned
+    if normals is not None and uv_channels:
+        return wx.generate_tangent_frame(positions, normals, uv_channels[0], triangles)
+    return None, None
+
+
 def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
                    source_index: Optional[list] = None,
                    blender_vcount: Optional[int] = None) -> wx.MeshGeometry:
@@ -236,7 +274,13 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
     from dataclasses import replace
 
     if not obj.get(sb.ASSEMBLED_KEY):
-        return live_geo  # standalone import: verts are the decoded bone-local coords already
+        # standalone import: verts are the decoded bone-local coords already — but still carry or
+        # generate the tangent frame (findings 0048/0039), the same as the assembled path below.
+        scap = read_capture(obj.data)
+        sgeo = wx.mesh_geometry_from_capture(scap) if scap is not None else None
+        t, b = _carry_or_generate_tangents(sgeo, live_geo.positions, live_geo.normals,
+                                           live_geo.uv_channels, live_geo.triangles, source_index)
+        return replace(live_geo, tangents=t, binormals=b) if t is not None else live_geo
     arm = obj.parent if (obj.parent is not None and obj.parent.type == "ARMATURE") else None
     hcap = read_capture(arm.data) if arm is not None else None
     if hcap is None or hcap.asset_type != "W3DHierarchy":
@@ -269,32 +313,6 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
         framed_infl = list(orig_geo.influences)  # legacy (non-split) caller: index-aligned
     framed = replace(live_geo, influences=framed_infl)
 
-    # Carry the shipped per-vertex TANGENT FRAME (<Tangents>/<Binormals>) through by SOURCE vertex,
-    # exactly as influences are carried above. Normal-mapped / specular shaders (e.g. ObjectsNOD.fx,
-    # DiffuseTexture+NormalMap+SpecMap) light in this tangent space; the stated rebuild used to DROP
-    # it, degenerating the tangent basis so the surface lit blown-out white in-game. EA's frame is
-    # NOT a plain UV-derived basis (its binormal is a raw averaged bitangent, not cross(N,T)), so we
-    # do NOT recompute it — we reuse the shipped one. For a topology-preserving edit (scale / move)
-    # the shipped directions stay valid (a uniform scale preserves directions). We emit it ONLY when
-    # EVERY exported vertex maps to a source frame; a mesh with ADDED geometry (a vertex with no
-    # source) gets NO frame (dropped, as before) — never a partial/invalid frame.
-    framed_tan = framed_bin = None
-    if (orig_geo is not None and orig_geo.tangents and orig_geo.binormals
-            and source_index is not None):
-        ft = [None] * live_geo.vertex_count
-        fb = [None] * live_geo.vertex_count
-        all_sourced = True
-        for i in range(live_geo.vertex_count):
-            src = source_index[i]
-            if src is not None and 0 <= src < len(orig_geo.tangents):
-                ft[i] = orig_geo.tangents[src]
-                fb[i] = orig_geo.binormals[src]
-            else:
-                all_sourced = False
-                break
-        if all_sourced:
-            framed_tan, framed_bin = ft, fb
-
     # Emit each vertex's influences with its position-reference bone (slot 0) FIRST, matching the
     # frame the position is disassembled against below — see :func:`_order_reference_first`.
     skinned = any(framed.influences)
@@ -323,6 +341,11 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
     positions, normals = sb._disassemble(framed, worlds, bone_index)
     new_pos = [tuple(p) for p in positions]
     new_norm = [tuple(n) for n in normals] if normals is not None else None
+    # The tangent frame, in the exported bone-local frame: carry the shipped one where the topology
+    # was preserved, generate a UV frame where geometry was added, drop it where the mesh never had
+    # one (findings 0048 / 0039). One authority: _carry_or_generate_tangents.
+    framed_tan, framed_bin = _carry_or_generate_tangents(
+        orig_geo, new_pos, new_norm, live_geo.uv_channels, live_geo.triangles, source_index)
     return replace(
         live_geo,
         position_channels=[new_pos] + list(live_geo.position_channels[1:]),
@@ -457,8 +480,9 @@ def export_mesh_object(obj: bpy.types.Object) -> tuple[wx.AssetCapture, str, str
         return cap, "byte-exact", "unmodified (verbatim authoring stash)" + suffix
     geo = live_mesh_geometry(obj)
     edited = wx.rewrite_mesh_geometry(cap, geo)
-    tan_note = ("shipped Tangents/Binormals carried through (topology preserved)"
-                if geo.tangents else "Tangents/Binormals dropped (added geometry / none shipped)")
+    tan_note = ("Tangents/Binormals present (shipped frame carried where topology preserved, "
+                "generated from UVs for added geometry)"
+                if geo.tangents else "no Tangents/Binormals (mesh shipped without a tangent frame)")
     return (edited, "stated",
             f"edited: {reason} — geometry rebuilt from live mesh (AABTree dropped; {tan_note}); "
             f"NOT byte-exact." + suffix)

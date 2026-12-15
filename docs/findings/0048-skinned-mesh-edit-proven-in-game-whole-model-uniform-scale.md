@@ -31,9 +31,26 @@ tangents, median dot ≈ 0). So the exporter must **not synthesise** it. Fix (co
 `scene_reader._to_bone_local` now **carries the shipped tangent frame through by source vertex**,
 exactly as bone influences are carried (0036); `w3x_xml._mesh_geometry_nodes` emits it right after
 `<Normals>` (schema order). It is emitted **only when every exported vertex maps to a source frame**
-(topology preserved — a uniform scale preserves directions, so the shipped frame stays valid); a mesh
-with **added** geometry still drops it (never a partial/invalid frame). A re-exported scale matches the
-shipped frame to avg dot **0.997**.
+(topology preserved — a uniform scale preserves directions, so the shipped frame stays valid). A
+re-exported scale matches the shipped frame to avg dot **0.997**. **Update:** added geometry no longer
+*drops* the frame — see the tangent-generation note below.
+
+### Tangent-frame GENERATION for authored geometry (closes 0039's open half)
+
+A brand-new / added vertex has no source frame to carry, so the carry path (above) left it with none —
+blown-out on a normal-mapped shader. `w3x_xml.generate_tangent_frame` now builds a standard UV-derived
+basis (Lengyel accumulation → Gram-Schmidt against the authored normal → binormal `N×T` with the
+accumulated-bitangent handedness; robust to the zero-length normals EA ships) **in the exported
+bone-local frame**, so authored geometry lights correctly instead of blowing out. One authority,
+`scene_reader._carry_or_generate_tangents`, decides per mesh: **carry** the shipped frame where
+topology is preserved (more faithful — EA's frame is not UV-derivable), **generate** where geometry was
+added, **drop** only where the mesh never shipped a frame (we never invent one the shader did not
+want). It runs on both the assembled and standalone export paths. Gated: a zero-EA unit test of the
+generator (orthonormal, UV-aligned, degenerate-normal-safe) plus a Blender gate
+(`test_tangent_generation.py`) that a topology-preserving edit **carries** and an add-geometry edit
+**generates** a valid per-vertex frame. Suite now **20/20**. Honest bound: the generated basis is a
+*standard* frame — self-consistent for a normal map authored in the same (e.g. Blender) space; matching
+a specific baker's exact mikktspace split is a later refinement, not needed to stop the blow-out.
 
 ### 2. Wheels swivel instead of rolling = scaling a rigged unit as if it were a mesh
 
@@ -81,8 +98,10 @@ combined `flying-nod` overlay (one overlay owns a family — overlays are mutual
   translation+rotation but **drops bone scale** (W3D pivots have no scale), while the mesh disassembly
   uses the full bone world — so scaling an armature in Blender is inconsistent between the two paths.
   Closing that is the next authoring step.
-- The tangent-carry fix covers **topology-preserving** edits only; **added** geometry still drops the
-  frame (0039 remains open for new vertices — regenerating EA's non-standard frame is unsolved).
+- The tangent frame is now **carried** (topology preserved) **or generated** (added geometry); only a
+  mesh that never shipped one gets none. The generated frame is a *standard* UV basis, not EA's exact
+  (non-UV-derivable) convention — fine for a normal map authored in the same space; exact mikktspace
+  parity with a specific baker is a later refinement.
 - The method scales to any factor (0.5×…5×) by changing `S`; large factors scale the **collision box**
   too (bigger bump radius, possible terrain/structure clipping) — expected, not a deform bug.
 
