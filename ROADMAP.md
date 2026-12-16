@@ -606,7 +606,7 @@ anyone can *check*, not merely trust.
   source. Each examined mod → a dated finding that promotes a type in COVERAGE. Design:
   **[docs/design/community-mods-as-frontier-reference.md](docs/design/community-mods-as-frontier-reference.md)**.
 - 📋 **Authoring helper tools — from the external-model retarget experience** (replace a KW unit with a user-made
-  Blender model: Kaguyan ship → Nod Vertigo, incl. new fire bones + a rapid dual laser). Each item is a concrete
+  Blender model onto the Nod Vertigo, incl. new fire bones + a rapid dual laser). Each item is a concrete
   friction point hit end-to-end; the goal is that the **user** can do this in Blender without re-deriving engine
   conventions or guessing coordinates. Ordered by pain × reuse:
   - 📋 **Whole-model uniform resize (one lever, consistent).** Resizing a rigged unit means scaling the mesh **and**
