@@ -701,8 +701,12 @@ anyone can *check*, not merely trust.
       (cached + fresh-assembly builds produced the same output big, sha `1b76ea3c…`). Combined with the stream
       cache: **~122s → ~32s** warm (and ~62s on a fresh assembly). CI unit-tested on a synthetic stream
       (load→save byte-identical, replace/insert, apply_many==single-op).
-    - 📋 Parallelize the per-source compiles (now the dominant remaining cost in the warm-cache loop, ~25s;
-      independent, own outdir; BAB takes one doc each).
+    - ⛔ Per-source compile parallelism is **not possible**: BAB holds a single-instance named Mutex (its
+      `ResidentInstance`), so two concurrent `dotnet BinaryAssetBuilder` processes crash ("Object
+      synchronization method was called from an unsynchronized block of code"). Tried a 16-way ThreadPool;
+      it failed exactly this way (the byte-identical gate caught it — nothing shipped). The ~25s compile is
+      now the dominant cost in the warm-cache loop; the real fix is 📋 **BAB resident mode** — keep ONE warm
+      BAB process and feed it the sources, eliminating the ~1s × N process startup — a larger, separate task.
   - 📋 **Targeted draw-bone override (don't rewrite the whole draw).** Simultaneous per-slot bones required overriding
     the `ScriptedModelDraw` — either copy ~190 lines or risk a minimal replacement. A helper that patches **only** the
     `WeaponFireFXBone`/`WeaponLaunchBone` mappings of a slot (leaving the rest of the draw intact) would be safer.

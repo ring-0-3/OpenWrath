@@ -1411,6 +1411,11 @@ def _collect_override_assets(cfg: dict, sources: list, work: Path) -> tuple[list
     to_splice: list = []
     all_iids: set = set()
     uncollected: list = []   # (src_name, declared_id, reason)
+    # NB: compiles run ONE AT A TIME on purpose. BAB holds a single-instance named Mutex (its
+    # ResidentInstance), so two concurrent `dotnet BinaryAssetBuilder` processes crash
+    # ("Object synchronization method was called from an unsynchronized block of code"). A per-source
+    # ThreadPool was tried and failed this way; the real compile speedup is BAB's RESIDENT mode (keep one
+    # warm process, feed it sources), not process-level parallelism — see ROADMAP.
     for src in sources:
         want = set(declared_overrides(src))
         print(f"  compiling {src.name} ({len(want)} overrides: {', '.join(sorted(want))})")
