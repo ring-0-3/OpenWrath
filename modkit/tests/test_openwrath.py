@@ -3002,5 +3002,97 @@ def _run_all():
     return 1 if failed else 0
 
 
+def _clone_model():
+    """The mint-new-model clone core (lib/clone_model.py), imported by name."""
+    import importlib
+    p = str(OPENWRATH.parent / "lib")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    return importlib.import_module("clone_model")
+
+
+def _mk_model_graph(wx):
+    """A synthetic donor model graph (stem NUATKBIKE), mirroring the real decompiled shape:
+    W3DContainer -> Hierarchy + SubObjects -> Mesh/CollisionBox; the mesh carries a SHARED FXShader
+    reference (ObjectsNOD.fx) that a clone must NOT rename. No EA content — hand-built nodes."""
+    def leaf(tag, text):
+        return wx.Node(tag=tag, attrib={}, text=text, children=[])
+    def cap(typ, aid, attrib=None, children=None):
+        at = dict(attrib or {}); at["id"] = aid
+        return wx.AssetCapture(asset_type=typ, asset_id=aid,
+                               node=wx.Node(tag=typ, attrib=at, text=None, children=children or []))
+    mesh_ro = wx.Node("RenderObject", {}, None, [leaf("Mesh", "NUATKBIKE_SKN.NEWSKIN")])
+    so_mesh = wx.Node("SubObject", {"BoneIndex": "0", "SubObjectID": "NEWSKIN"}, None, [mesh_ro])
+    cbox_ro = wx.Node("RenderObject", {}, None, [leaf("CollisionBox", "NUATKBIKE_SKN.OBBOX")])
+    so_cbox = wx.Node("SubObject", {"BoneIndex": "0", "SubObjectID": "OBBOX"}, None, [cbox_ro])
+    container = cap("W3DContainer", "NUATKBIKE_SKN", {"Hierarchy": "NUATKBIKE_SKL"}, [so_mesh, so_cbox])
+    hier = cap("W3DHierarchy", "NUATKBIKE_SKL")
+    shader = wx.Node("FXShader", {"ShaderName": "ObjectsNOD.fx"}, None, [])  # SHARED — keep verbatim
+    mesh = cap("W3DMesh", "NUATKBIKE_SKN.NEWSKIN", None, [shader])
+    cbox = cap("W3DCollisionBox", "NUATKBIKE_SKN.OBBOX")
+    anim = cap("W3DAnimation", "NUATKBIKE_IDLA", {"Hierarchy": "NUATKBIKE_SKL"})
+    return [container, hier, mesh, cbox, anim]
+
+
+def test_clone_model_remaps_ids_and_internal_refs():
+    """clone_graph renames every asset id AND every internal cross-ref (Container.Hierarchy, SubObject
+    Mesh/CollisionBox, Animation.Hierarchy) to the new stem, leaves SHARED refs (FXShader) verbatim,
+    and leaves NO donor-stem id anywhere. The resulting graph has no dangling internal refs."""
+    wx, cm = _wx(), _clone_model()
+    graph = _mk_model_graph(wx)
+    cloned, id_map = cm.clone_graph(graph, "NUATKBIKE", "NUPROWLER")
+    by_type = {c.asset_type: c for c in cloned}
+    assert by_type["W3DContainer"].asset_id == "NUPROWLER_SKN"
+    assert by_type["W3DContainer"].node.attrib["Hierarchy"] == "NUPROWLER_SKL"
+    assert by_type["W3DHierarchy"].asset_id == "NUPROWLER_SKL"
+    assert by_type["W3DMesh"].asset_id == "NUPROWLER_SKN.NEWSKIN"
+    assert by_type["W3DCollisionBox"].asset_id == "NUPROWLER_SKN.OBBOX"
+    assert by_type["W3DAnimation"].asset_id == "NUPROWLER_IDLA"
+    assert by_type["W3DAnimation"].node.attrib["Hierarchy"] == "NUPROWLER_SKL"
+    # the SubObject leaf refs followed the rename
+    refs = cm.referenced_ids(by_type["W3DContainer"])
+    assert "NUPROWLER_SKN.NEWSKIN" in refs and "NUPROWLER_SKN.OBBOX" in refs
+    # the SHARED shader reference was NOT touched
+    shname = by_type["W3DMesh"].node.children[0].attrib["ShaderName"]
+    assert shname == "ObjectsNOD.fx"
+    # no donor-stem id survives anywhere in the serialized clone
+    from io import StringIO  # noqa: F401  (illustrative — we scan the node trees)
+    def all_ids(cap):
+        out = []
+        def w(n):
+            if "id" in n.attrib: out.append(n.attrib["id"])
+            if n.attrib.get("Hierarchy"): out.append(n.attrib["Hierarchy"])
+            if n.text: out.append(n.text)
+            for c in n.children: w(c)
+        w(cap.node); return out
+    assert not any("NUATKBIKE" in v for c in cloned for v in all_ids(c))
+    assert cm.dangling_internal_refs(cloned) == set()
+
+
+def test_clone_model_is_pure_and_refuses_foreign_stem():
+    """The input captures are not mutated (deep copy), and build_id_map refuses an id that does not
+    begin with the stem — a SHARED asset must not be silently renamed."""
+    wx, cm = _wx(), _clone_model()
+    graph = _mk_model_graph(wx)
+    before = graph[0].node.attrib["id"]
+    cm.clone_graph(graph, "NUATKBIKE", "NUPROWLER")
+    assert graph[0].node.attrib["id"] == before == "NUATKBIKE_SKN"   # donor capture untouched
+    try:
+        cm.build_id_map(["NUATKBIKE_SKN", "GENERICSKL_SHARED"], "NUATKBIKE", "NUPROWLER")
+        assert False, "expected refusal on a foreign-stem id"
+    except ValueError as e:
+        assert "SHARED" in str(e) or "stem" in str(e)
+
+
+def test_clone_model_flags_incomplete_graph():
+    """If a referenced member is missing from the captured set, its ref can't remap and stays a donor
+    id — dangling_internal_refs surfaces it (so the caller knows the capture was incomplete)."""
+    wx, cm = _wx(), _clone_model()
+    graph = _mk_model_graph(wx)
+    partial = [c for c in graph if c.asset_type != "W3DMesh"]   # drop the mesh
+    cloned, _ = cm.clone_graph(partial, "NUATKBIKE", "NUPROWLER")
+    assert "NUATKBIKE_SKN.NEWSKIN" in cm.dangling_internal_refs(cloned)
+
+
 if __name__ == "__main__":
     sys.exit(_run_all())
