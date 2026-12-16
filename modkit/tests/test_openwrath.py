@@ -2883,6 +2883,107 @@ def test_frames_anchors_flag_decoupled_and_coupled():
     assert next(r for r in cpl["rows"] if r["id"] == "FX")["anchors"][0]["via"] == "drawable root (no attach)"
 
 
+def _linked_stream():
+    """The shared linked-stream format core (lib/linked_stream.py), imported by name."""
+    import importlib
+    p = str(OPENWRATH.parent / "lib")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    return importlib.import_module("linked_stream")
+
+
+def _build_linked_stream(d, stream, assets):
+    """Write a minimal but VALID synthetic linked stream (manifest+bin+relo+imp) from a list of asset
+    dicts {tid,iid,th,ih,inst,relo,imp,refs:[(tid,iid)],name,src}. Pure synthetic bytes — no EA content.
+    Same layout _entry_from_compile_manifest reads, so a one-asset build doubles as a 'compile manifest'."""
+    name_buf, src_buf, ref_buf, entries = bytearray(), bytearray(), bytearray(), []
+    for a in assets:
+        refs = b"".join(struct.pack("<2I", t, i) for t, i in a["refs"])
+        entries.append([a["tid"], a["iid"], a["th"], a["ih"], len(ref_buf), len(a["refs"]),
+                        len(name_buf), len(src_buf), len(a["inst"]), len(a["relo"]), len(a["imp"])])
+        ref_buf += refs
+        name_buf += a["name"].encode() + b"\x00"
+        src_buf += a["src"].encode() + b"\x00"
+    hdr = [0, 0, len(assets),
+           sum(len(a["inst"]) for a in assets),
+           max(len(a["inst"]) for a in assets),
+           max(len(a["relo"]) for a in assets),
+           max(len(a["imp"]) for a in assets),
+           len(ref_buf), 0, len(name_buf), len(src_buf)]
+    man = b"\x00\x01\x05\x00" + struct.pack("<11I", *hdr)
+    for e in entries:
+        man += struct.pack("<4I7i", *e)
+    man += ref_buf + b"" + name_buf + src_buf          # refManNameBuf empty
+    Path(d).mkdir(parents=True, exist_ok=True)
+    (Path(d) / f"{stream}.manifest").write_bytes(man)
+    (Path(d) / f"{stream}.bin").write_bytes(b"BIN0" + b"".join(a["inst"] for a in assets))
+    (Path(d) / f"{stream}.relo").write_bytes(b"REL0" + b"".join(a["relo"] for a in assets))
+    (Path(d) / f"{stream}.imp").write_bytes(b"IMP0" + b"".join(a["imp"] for a in assets))
+
+
+def _asset_bytes(a):
+    return (struct.pack("<8I", a["tid"], a["iid"], a["th"], a["ih"],
+                        len(a["inst"]), len(a["relo"]), len(a["imp"]), 0)
+            + a["inst"] + a["relo"] + a["imp"])
+
+
+def test_linked_stream_roundtrip_replace_insert():
+    """lib/linked_stream.py (the ONE linked-stream format authority behind splice/insert + the batched
+    build splice): (1) load->save is BYTE-IDENTICAL on arbitrary valid input (faithful parser+serializer);
+    (2) replace swaps only the target chunk, leaving siblings intact; (3) insert appends a new asset and
+    bumps the count; (4) apply_many([one]) == the single op. Pure synthetic bytes — no EA content."""
+    L = _linked_stream()
+    A = dict(tid=0x11, iid=0xA1, th=0x100, ih=0x200, inst=b"AAAA", relo=b"ar", imp=b"ai", refs=[(0x11, 0xB1)], name="T:A", src="a.xml")
+    B = dict(tid=0x12, iid=0xB1, th=0x101, ih=0x201, inst=b"BBBBBB", relo=b"br", imp=b"", refs=[], name="T:B", src="b.xml")
+    C = dict(tid=0x13, iid=0xC1, th=0x102, ih=0x202, inst=b"CC", relo=b"", imp=b"ci", refs=[(0x11, 0xA1), (0x12, 0xB1)], name="T:C", src="c.xml")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src = tmp / "src"
+        _build_linked_stream(src, "static_mod", [A, B, C])
+        orig = {ext: (src / f"static_mod.{ext}").read_bytes() for ext in ("manifest", "bin", "relo", "imp")}
+
+        # (1) no-op load->save is byte-identical
+        out0 = tmp / "out0"
+        L.LinkedStream.load(str(src), "static_mod").save(str(out0), "static_mod")
+        for ext in ("manifest", "bin", "relo", "imp"):
+            assert (out0 / f"static_mod.{ext}").read_bytes() == orig[ext], f"load->save changed .{ext}"
+
+        # (2) replace B with a bigger instance + different refcount; A and C chunks must be untouched
+        Bn = dict(B, inst=b"NEWBINST", ih=0x999, refs=[(0x13, 0xC1)])
+        Bmf = tmp / "bmf"
+        _build_linked_stream(Bmf, "m", [Bn])
+        out1 = tmp / "out1"
+        s = L.LinkedStream.load(str(src), "static_mod")
+        s.replace(0x12, 0xB1, _asset_bytes(Bn), (Bmf / "m.manifest").read_bytes())
+        s.save(str(out1), "static_mod")
+        r = L.LinkedStream.load(str(out1), "static_mod")
+        bidx = {(e[0], e[1]): i for i, e in enumerate(r.E)}
+        assert r.binC[bidx[(0x12, 0xB1)]] == b"NEWBINST"          # target swapped
+        assert r.binC[bidx[(0x11, 0xA1)]] == b"AAAA"              # sibling intact
+        assert r.binC[bidx[(0x13, 0xC1)]] == b"CC"
+        assert r.E[bidx[(0x12, 0xB1)]][3] == 0x999                # InstanceHash updated
+        assert r.E[bidx[(0x12, 0xB1)]][5] == 1                    # AssetReferenceCount updated
+
+        # (3) insert a brand-new asset D
+        D = dict(tid=0x14, iid=0xD1, th=0x103, ih=0x203, inst=b"DD", relo=b"dr", imp=b"di", refs=[], name="T:D", src="d.xml")
+        Dmf = tmp / "dmf"
+        _build_linked_stream(Dmf, "m", [D])
+        out2 = tmp / "out2"
+        s2 = L.LinkedStream.load(str(src), "static_mod")
+        s2.insert(_asset_bytes(D), (Dmf / "m.manifest").read_bytes(), source_label="openwrath:test")
+        s2.save(str(out2), "static_mod")
+        r2 = L.LinkedStream.load(str(out2), "static_mod")
+        assert len(r2.E) == 4 and (0x14, 0xD1) in {(e[0], e[1]) for e in r2.E}
+
+        # (4) apply_many of a single replace == the single replace above (byte-identical)
+        out3 = tmp / "out3"
+        (tmp / "bn.asset").write_bytes(_asset_bytes(Bn))
+        L.apply_many(str(src), str(out3), "static_mod",
+                     [(0x12, 0xB1, str(tmp / "bn.asset"), str(Bmf / "m.manifest"))], [])
+        for ext in ("manifest", "bin", "relo", "imp"):
+            assert (out3 / f"static_mod.{ext}").read_bytes() == (out1 / f"static_mod.{ext}").read_bytes()
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

@@ -1326,47 +1326,28 @@ def _insert_drift_guard(insert: list, stream_manifest: Path, adopt_schema: bool)
 
 def _apply_overrides(work: Path, cur: Path, stream: str, name: str,
                      replace: list, insert: list, adopt_th: dict) -> Path:
-    """Chain the override ops over an extracted stream dir `cur`: splice each REPLACE, insert each new
-    asset, returning the final dir. Shared by `mod bake` and `mod build-local`; reuses
-    `lib/splice_asset.py` / `lib/insert_asset.py` (the single source of the manifest/bin/relo/imp format)
-    rather than re-deriving it. (Those tools operate on `static_mod.*`-named files, so `cur` must hold the
-    stream under that normalized name — the caller arranges it.)"""
-    import subprocess, shutil
-    # A linked stream dir is only usable if ALL FOUR parallel files exist — a splice/insert that writes the
-    # manifest but dies before .relo/.imp (e.g. disk full) leaves a partial dir that fails OPAQUELY in the *next*
-    # step. Check the full set here so a partial write is caught at its source with the producer's own stderr.
-    def _complete(d: Path) -> bool:
-        return all((d / f"{stream}.{ext}").exists() for ext in ("manifest", "bin", "relo", "imp"))
-    # Each op step writes a FULL copy of the ~400 MB stream; keeping all N (one per override) needs N×400 MB of
-    # temp (tens of GB for a large mod → disk-full). Delete each intermediate op dir once the next supersedes it,
-    # bounding temp to ~2 copies regardless of override count. Never delete the caller's input dir (`cur`).
-    base_in = cur
-    step = 0
-
-    def _advance(prev, nxt):
-        if prev is not base_in and str(prev).startswith(str(work)):
-            shutil.rmtree(prev, ignore_errors=True)
-        return nxt
-
-    for tid, iid, af, mf in replace:
-        nxt = work / f"op{step}"; step += 1
-        r = subprocess.run(["python3", str(LIB / "splice_asset.py"), str(cur), str(af),
-                            str(mf), str(nxt), f"{tid:08x}", f"{iid:08x}"],
-                           capture_output=True, text=True)
-        if not _complete(nxt):
-            sys.exit(f"error: splice failed for {tid:08x}:{iid:08x} (incomplete stream dir):\n{r.stdout}{r.stderr}")
-        cur = _advance(cur, nxt)
-    for tid, iid, af, mf in insert:
-        nxt = work / f"op{step}"; step += 1
-        cmd = ["python3", str(LIB / "insert_asset.py"), str(cur), str(af),
-               str(mf), str(nxt), stream, f"openwrath:{name}"]
-        if tid in adopt_th:                       # adopt the stream's schema hash for this drifted type
-            cmd += ["--type-hash", f"{adopt_th[tid]:08x}"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if not _complete(nxt):
-            sys.exit(f"error: insert failed for {tid:08x}:{iid:08x} (incomplete stream dir):\n{r.stdout}{r.stderr}")
-        cur = _advance(cur, nxt)
-    return cur
+    """Apply every override op over an extracted stream dir `cur` in ONE pass — splice each REPLACE, insert
+    each new asset — and return the output dir. Shared by `mod bake` and `mod build-local`; reuses
+    `lib/linked_stream.py` (the single source of the manifest/bin/relo/imp format) rather than re-deriving
+    it. (`cur` must hold the stream under its normalized `{stream}.*` name — the caller arranges it; `cur`
+    is only read, never mutated, so it may be the read-only complete-stream cache.)"""
+    # ONE load->save pass applies every REPLACE then every INSERT, via linked_stream.apply_many — the single
+    # source of the manifest/bin/relo/imp format (invariant 3; splice_asset.py/insert_asset.py are thin CLI
+    # wrappers over the same core). This replaces the old chain of N subprocesses that EACH re-read and rewrote
+    # the whole ~400 MB stream (O(overrides × stream size) → one read, one write). Byte-identical to the old
+    # chained path (replaces first, then inserts in order): the build's output-.big sha gate proves it.
+    sys.path.insert(0, str(LIB))
+    import linked_stream
+    out = work / "spliced"
+    try:
+        linked_stream.apply_many(str(cur), str(out), stream, replace, insert,
+                                 source_label=f"openwrath:{name}", type_hashes=adopt_th)
+    except Exception as e:
+        sys.exit(f"error: splice/insert failed assembling the stream: {e}")
+    # A usable linked stream needs ALL FOUR parallel files (a partial write fails OPAQUELY in the next step).
+    if not all((out / f"{stream}.{ext}").exists() for ext in ("manifest", "bin", "relo", "imp")):
+        sys.exit(f"error: batched splice produced an incomplete stream dir: {out}")
+    return out
 
 
 def _find_compiled_asset(assets_dir: Path, tid: int, th: int, iid: int, ih: int) -> Path | None:

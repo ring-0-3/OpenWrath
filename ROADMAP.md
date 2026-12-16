@@ -694,9 +694,15 @@ anyone can *check*, not merely trust.
       change. A hit points `comp` straight at the cache (zero-copy — the splice never mutates it). Gated
       byte-identical: cold vs warm builds produced the same output big (sha `1b76ea3c…`); ~122s → ~95s.
       `--no-stream-cache` / `OPENWRATH_NO_STREAM_CACHE` forces a fresh assembly.
-    - 📋 Single batched splice pass (one read/write instead of N full-400 MB copies) via a shared `linked_stream`
-      core both single-asset CLIs reuse — behind the same byte-identical gate (touches the verified overlay path,
-      shared with `bake`). 📋 Parallelize the per-source compiles (independent, own outdir; BAB takes one doc each).
+    - ✅ **Batched splice (DONE this session).** A new `lib/linked_stream.py` is now the ONE authority for the
+      manifest/bin/relo/imp edit format; `splice_asset.py`/`insert_asset.py` are thin wrappers over it, and
+      `_apply_overrides` (shared by `bake` + `build-local`) applies all N replaces + inserts in ONE load→save
+      pass instead of N subprocesses each rewriting the whole ~400 MB stream. Gated byte-identical both ways
+      (cached + fresh-assembly builds produced the same output big, sha `1b76ea3c…`). Combined with the stream
+      cache: **~122s → ~32s** warm (and ~62s on a fresh assembly). CI unit-tested on a synthetic stream
+      (load→save byte-identical, replace/insert, apply_many==single-op).
+    - 📋 Parallelize the per-source compiles (now the dominant remaining cost in the warm-cache loop, ~25s;
+      independent, own outdir; BAB takes one doc each).
   - 📋 **Targeted draw-bone override (don't rewrite the whole draw).** Simultaneous per-slot bones required overriding
     the `ScriptedModelDraw` — either copy ~190 lines or risk a minimal replacement. A helper that patches **only** the
     `WeaponFireFXBone`/`WeaponLaunchBone` mappings of a slot (leaving the rest of the draw intact) would be safer.
