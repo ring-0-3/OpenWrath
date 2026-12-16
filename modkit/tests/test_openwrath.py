@@ -2701,6 +2701,77 @@ def test_progress_bar_never_paints_a_false_hundred_percent_before_done():
 
 
 # --- runner (used when pytest is absent) -------------------------------------------------
+def test_footprint_concept_hint():
+    """The concept-map points a VISIBLE property at its off-name controller (health bar -> Geometry),
+    and returns None for a concept with no special controller."""
+    assert "Geometry" in ow._concept_hint("health")[0]
+    assert "Geometry" in ow._concept_hint("healthbar")[0]   # alias
+    assert "ParticleSysBone" in ow._concept_hint("contrail")[0]  # alias -> trail
+    assert ow._concept_hint("laser") is None
+
+
+def test_footprint_parse_draw_modules():
+    """A draw's <Model>, bone references (single + space-separated list) and AttachToBoneInAnotherModule
+    are pulled out per draw, sibling-sliced, tolerating multiline tags."""
+    xml = (
+        '<Draws>\n'
+        '  <ScriptedModelDraw id="ModuleTag_01">\n'
+        '    <ModelConditionState><Model\n Name="Main_SKN" /></ModelConditionState>\n'
+        '    <WeaponFireFXBone BoneName="FX_GUN" />\n'
+        '  </ScriptedModelDraw>\n'
+        '  <ScriptedModelDraw id="ModuleTag_FX"\n'
+        '      AttachToBoneInAnotherModule="Bone_Main01"\n'
+        '      ExtraPublicBone="B_L1 B_R1">\n'
+        '    <ModelConditionState><Model Name="FXBones" />\n'
+        '      <ParticleSysBone BoneName="B_L1" FXParticleSystemTemplate="Contrail" />\n'
+        '      <ParticleSysBone BoneName="B_R1" FXParticleSystemTemplate="Contrail" />\n'
+        '    </ModelConditionState>\n'
+        '  </ScriptedModelDraw>\n'
+        '</Draws>\n'
+    )
+    draws = ow._parse_draw_modules(xml)
+    assert [d["id"] for d in draws] == ["ModuleTag_01", "ModuleTag_FX"]
+    main, fx = draws
+    assert main["models"] == ["Main_SKN"] and main["bones"] == ["FX_GUN"]
+    assert fx["models"] == ["FXBones"]
+    assert fx["bones"] == ["B_L1", "B_R1"]        # ParticleSysBone BoneName + ExtraPublicBone list, de-duped
+    assert fx["attach"] == ["Bone_Main01"]
+
+
+def test_footprint_resolve_draws_flags_cross_skeleton():
+    """The payload: a draw whose bones live in a SEPARATE model's hierarchy is flagged cross_skeleton, and
+    a model whose container references a differently-named hierarchy (SKN->SKL) still resolves via refs."""
+    entries = [
+        {"name": "W3DContainer:MAIN_SKN", "iid": 1, "refs": [(0, 10)]},   # -> hierarchy iid 10
+        {"name": "W3DHierarchy:MAIN_SKL", "iid": 10, "refs": []},
+        {"name": "W3DMesh:MAIN_SKN.MESH", "iid": 2, "refs": []},
+        {"name": "W3DContainer:FXBONES", "iid": 3, "refs": [(0, 30)]},
+        {"name": "W3DHierarchy:FXBONES", "iid": 30, "refs": []},
+        {"name": "W3DMesh:FXBONES.PLANE", "iid": 4, "refs": []},
+    ]
+    idx = {"entries": entries, "by_iid": {e["iid"]: e for e in entries}}
+    # name-differing hierarchy resolves through the container's refs
+    assert ow._resolve_model_assets(idx, "Main_SKN")["hierarchy"] == ["W3DHierarchy:MAIN_SKL"]
+
+    xml = (
+        '<Draws>\n'
+        '  <ScriptedModelDraw id="ModuleTag_01"><Model Name="Main_SKN" />\n'
+        '    <WeaponFireFXBone BoneName="FX_GUN" /></ScriptedModelDraw>\n'
+        '  <ScriptedModelDraw id="ModuleTag_FX" AttachToBoneInAnotherModule="Bone_Main01">\n'
+        '    <Model Name="FXBones" />\n'
+        '    <ParticleSysBone BoneName="B_L1" /><ParticleSysBone BoneName="B_R1" />\n'
+        '  </ScriptedModelDraw>\n'
+        '</Draws>\n'
+    )
+    graph = ow._resolve_unit_draws(idx, xml)
+    assert graph["primary_hierarchy"] == "W3DHierarchy:MAIN_SKL"
+    by_id = {d["id"]: d for d in graph["draws"]}
+    assert by_id["ModuleTag_01"]["bone_hierarchy"] == "W3DHierarchy:MAIN_SKL"
+    assert by_id["ModuleTag_01"]["cross_skeleton"] is False
+    assert by_id["ModuleTag_FX"]["bone_hierarchy"] == "W3DHierarchy:FXBONES"
+    assert by_id["ModuleTag_FX"]["cross_skeleton"] is True   # the trap: bones in a different skeleton
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

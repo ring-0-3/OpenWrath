@@ -662,6 +662,16 @@ anyone can *check*, not merely trust.
     FILE: LaserState* — **verified to flag the exact pre-fix Vertigo bug** (finding 0050). Next (the heavier
     variant): learn co-occurrence from decompiled SHIPPED units (cross-file, so the weapon's nugget counts too)
     and turn the companion check into the lint named above. Generalizes to every required-companion trap.
+  - ✅ **Footprint now spans three layers — concept-map + draw→skeleton resolution (DONE this session).** Two gaps
+    the retarget exposed: a concept whose controller isn't named after it (the health bar is `<Geometry>`, not a
+    draw), and a bone reference that resolves against a *separate* FX model's skeleton, not the unit's main one
+    (the contrails live in `W3DHierarchy:NUVERTFXBONES`, attached via `AttachToBoneInAnotherModule`, so editing
+    `NUVERT_SKL` did nothing). Added: (a) a `_CONCEPT_MAP` so `footprint health|selection|trail|stealth` prints the
+    real controlling element; (b) `footprint <kw> --check UNIT --models --target <mod>` which resolves each draw's
+    `<Model>` to its `W3DContainer`/`W3DHierarchy`/`W3DMesh` in the stream index (following container refs when the
+    hierarchy name differs, e.g. `NUVert_SKN`→`NUVERT_SKL`) and **flags any draw whose bones resolve against a
+    different skeleton than the main draw** — the exact miss behind the contrail retune. CI-safe unit tests cover
+    the parser, the concept-map and the cross-skeleton flag (synthetic fixtures, no EA content).
   - 📋 **Targeted draw-bone override (don't rewrite the whole draw).** Simultaneous per-slot bones required overriding
     the `ScriptedModelDraw` — either copy ~190 lines or risk a minimal replacement. A helper that patches **only** the
     `WeaponFireFXBone`/`WeaponLaunchBone` mappings of a slot (leaving the rest of the draw intact) would be safer.

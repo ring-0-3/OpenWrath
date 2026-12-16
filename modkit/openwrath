@@ -3085,12 +3085,195 @@ def cmd_trace(args) -> int:
     return 0
 
 
+# Concept → the element/mechanism that actually CONTROLS a visible property whose controller is not named
+# after it (so a keyword grep alone misses it). Pure data — extend freely. Keyed by canonical concept;
+# _CONCEPT_ALIASES maps the words people actually type onto a canonical key.
+_CONCEPT_MAP = {
+    "health": ("<Geometry><Shape Type=\"BOX|CYLINDER|SPHERE\" MajorRadius/MinorRadius/Height>  (on the GameObject)",
+               "The health bar floats at the Geometry HEIGHT and the selection/target footprint is the radii. "
+               "It is NOT set by a draw or a bone — resize the <Geometry> to move/scale it. A replaced mesh that "
+               "is far bigger than the stock one leaves the bar sitting at the OLD size until you grow Geometry."),
+    "selection": ("<Geometry><Shape ... MajorRadius/MinorRadius/Height>  (on the GameObject)",
+                  "Selection circle + targetability + where the health bar floats all come from the logic Geometry, "
+                  "independent of the visual mesh."),
+    "trail": ("<ParticleSysBone FXParticleSystemTemplate=...> inside a (Scripted)ModelDraw",
+              "The emitter BONES live in THAT DRAW'S <Model> hierarchy — frequently a SEPARATE FX model attached "
+              "with AttachToBoneInAnotherModule, NOT the unit's main skeleton (W3D*_SKL). Editing the main skeleton "
+              "does nothing. Run  `footprint trail --check UNIT --models --target <mod>`  to see which W3DHierarchy "
+              "each draw's bones actually resolve against. (This is the cross-model miss behind the contrail retune.)"),
+    "stealth": ("<InvisibilityUpdate><InvisibilityNugget ...>  (on the GameObject)",
+                "Cloak is an update module with its own Entering/LeavingStealthFX and a ForbiddenConditions list; "
+                "the mesh/draw does not control it."),
+}
+_CONCEPT_ALIASES = {
+    "healthbar": "health", "hp": "health", "lifebar": "health", "hitpoints": "health",
+    "selectable": "selection", "selectioncircle": "selection",
+    "contrail": "trail", "exhaust": "trail", "jet": "trail", "smoke": "trail", "wake": "trail",
+    "cloak": "stealth", "invisible": "stealth", "invisibility": "stealth",
+}
+
+
+def _concept_hint(kwl: str):
+    """Return (controller, note) if the keyword names a visible property with a known off-name controller."""
+    key = _CONCEPT_ALIASES.get(kwl)
+    if key is None:
+        for k in list(_CONCEPT_MAP) + list(_CONCEPT_ALIASES):
+            if k in kwl or kwl in k:
+                key = _CONCEPT_ALIASES.get(k, k)
+                break
+    return _CONCEPT_MAP.get(key) if key else None
+
+
+# Attributes that carry a BONE name (single, or a space-separated list), so a draw's bone references can be
+# gathered without an XML parser. The payload is cross-checking these against the draw's OWN model hierarchy.
+_BONE_ATTRS = ("BoneName", "WeaponFireFXBone", "WeaponLaunchBone", "WeaponRecoilBone", "RecoilBone",
+               "FXBone", "MuzzleFlashBone", "LaunchBoneSlot")
+_BONE_LIST_ATTRS = ("ExtraPublicBone",)
+
+
+def _parse_draw_modules(utext: str) -> list:
+    """Heuristic parse of every *Draw module in a unit and the models + bones it references. Sibling-sliced
+    (draw modules do not nest a same-named draw), so it needs no real XML parser and tolerates comments.
+    Catches the trap that bit the contrails: a draw's bones belong to ITS OWN <Model>'s hierarchy."""
+    def _uniq(xs):
+        return list(dict.fromkeys(xs))
+    opens = list(re.finditer(r"<(\w*Draw)\b([^>]*)", utext))
+    draws = []
+    for i, m in enumerate(opens):
+        start, tag = m.start(), m.group(1)
+        end = opens[i + 1].start() if i + 1 < len(opens) else len(utext)
+        seg = utext[start:end]
+        idm = re.search(r'\bid="([^"]+)"', m.group(2))
+        bones = set()
+        for a in _BONE_ATTRS:
+            for v in re.findall(r'\b%s="([^"]+)"' % a, seg):
+                bones.add(v.strip())
+        for a in _BONE_LIST_ATTRS:
+            for v in re.findall(r'\b%s="([^"]+)"' % a, seg):
+                bones.update(v.split())
+        draws.append({
+            "tag": tag,
+            "id": idm.group(1) if idm else None,
+            "models": _uniq(re.findall(r'<Model\s+Name="([^"]+)"', seg)),
+            "attach": _uniq(re.findall(r'AttachToBoneInAnotherModule="([^"]+)"', seg)),
+            "bones": sorted(b for b in bones if b),
+        })
+    return draws
+
+
+def _resolve_model_assets(idx: dict, model_name: str) -> dict:
+    """Resolve a draw's <Model Name> to the compiled art assets in the stream, by name: a Model named X maps
+    to W3DContainer:X, W3DHierarchy:X, and W3DMesh:X.* (SAGE's shared-base-name convention)."""
+    ml = model_name.lower()
+    out = {"container": [], "hierarchy": [], "mesh": [], "other": []}
+    container_entries = []
+    for e in idx["entries"]:
+        nm = e.get("name")
+        if not nm or ":" not in nm:
+            continue
+        typ, inst = nm.split(":", 1)
+        il = inst.lower()
+        if il == ml or il.startswith(ml + "."):
+            tl = typ.lower()
+            bucket = ("container" if "container" in tl else
+                      "hierarchy" if "hierarchy" in tl else
+                      "mesh" if "mesh" in tl else "other")
+            out[bucket].append(nm)
+            if bucket == "container":
+                container_entries.append(e)
+    # Names can differ: a NUVert_SKN container references the NUVERT_SKL hierarchy. When no hierarchy matched
+    # by name, follow the container's outgoing refs to the real W3DHierarchy (reuses idx refs/by_iid).
+    if not out["hierarchy"] and container_entries:
+        for ce in container_entries:
+            for (_rt, ri) in ce.get("refs", []):
+                child = idx.get("by_iid", {}).get(ri)
+                cn = child.get("name") if child else None
+                if cn and ":" in cn and "hierarchy" in cn.split(":", 1)[0].lower():
+                    out["hierarchy"].append(cn)
+    return out
+
+
+def _resolve_unit_draws(idx: dict, utext: str) -> dict:
+    """The draw→model→skeleton graph for a unit: for each draw, which W3DHierarchy its bones resolve against,
+    and whether that differs from the main draw's skeleton (the cross-model gotcha)."""
+    draws = _parse_draw_modules(utext)
+    primary = None
+    for d in draws:
+        resolved, bone_hier = [], None
+        for mn in d["models"]:
+            a = _resolve_model_assets(idx, mn)
+            h = a["hierarchy"][0] if a["hierarchy"] else None
+            if bone_hier is None and h:
+                bone_hier = h
+            resolved.append({"model": mn, "hierarchy": h, "mesh": a["mesh"]})
+        if primary is None and bone_hier:
+            primary = bone_hier
+        d["resolved"], d["bone_hierarchy"] = resolved, bone_hier
+    for d in draws:
+        d["cross_skeleton"] = bool(d["bones"] and d["bone_hierarchy"] and primary
+                                   and d["bone_hierarchy"] != primary)
+    return {"primary_hierarchy": primary, "draws": draws}
+
+
+def _footprint_resolve_models(args):
+    """Shared draw→skeleton resolution for footprint --models. Returns (unit_file, graph) or (None, message)."""
+    import subprocess
+    cfg = read_config()
+    (sdk,) = _need(cfg, "sdk")
+    unit = args.check
+    if not unit:
+        return None, "--models needs --check UNIT (the unit whose draws to resolve)"
+    if Path(unit).is_file():
+        ufile = unit
+    else:
+        rr = subprocess.run(["grep", "-rlF", f'id="{unit}"', sdk, "--include=*.xml"],
+                            capture_output=True, text=True)
+        cands = [f for f in rr.stdout.splitlines() if f and "/maps/" not in f.lower()]
+        if not cands:
+            return None, f'no SDK source declares id="{unit}" (and it is not a file path)'
+        ufile = cands[0]
+    utext = Path(ufile).read_text(encoding="utf-8", errors="replace")
+    idx = load_stream_index(cfg, args.target, args.stream)
+    return ufile, _resolve_unit_draws(idx, utext)
+
+
+def _footprint_models_json(args):
+    ufile, graph = _footprint_resolve_models(args)
+    return {"error": graph} if ufile is None else {"unit_file": Path(ufile).name, **graph}
+
+
+def _print_draw_models(graph, ufile):
+    print(f"\nDRAW → MODEL → SKELETON resolution  ({Path(ufile).name}):")
+    print(f"  main skeleton (first draw's model): {graph['primary_hierarchy'] or '(none resolved)'}")
+    for d in graph["draws"]:
+        print(f"\n  {d['tag']}" + (f"  id={d['id']}" if d["id"] else ""))
+        if d["resolved"]:
+            for r in d["resolved"]:
+                extra = f"   mesh: {', '.join(r['mesh'])}" if r["mesh"] else ""
+                print(f"    Model {r['model']}  →  {r['hierarchy'] or '(not found in stream)'}{extra}")
+        else:
+            print("    (no <Model> of its own — uses the inherited/main model)")
+        if d["attach"]:
+            print(f"    attaches to bone(s) of another module: {', '.join(d['attach'])}")
+        if d["bones"]:
+            warn = ("  ⚠ DIFFERENT skeleton than the main draw — edit THIS hierarchy, not the main one"
+                    if d["cross_skeleton"] else "")
+            print(f"    bone refs: {', '.join(d['bones'])}")
+            print(f"      → resolve in {d['bone_hierarchy'] or '(main skeleton)'}{warn}")
+    print("\n  To move/retune a bone, override the W3DHierarchy named on its draw above — NOT the unit's main\n"
+          "  skeleton unless they are the same asset. (This is the cross-model miss behind the contrail retune.)")
+
+
 def cmd_footprint(args) -> int:
-    """Element footprint — every place a CONCEPT touches across the SDK source tree: which element
-    TYPES carry the keyword, in how many files, and (the key signal) how they CO-OCCUR in the same
-    file, so a required-companion module is visible instead of hidden. The tool that would have
-    surfaced the laser triad (ActivateLaserNugget + LaserDraw + LaserState) at a glance — see
-    docs/findings/0050. Scans the authoring source you edit; it does not decompile a stream."""
+    """Element footprint — every place a CONCEPT touches, across THREE layers so a cross-layer dependency
+    can't hide: (1) the SDK authoring source — which element TYPES carry the keyword, in how many files, and
+    (the key signal) how they CO-OCCUR in one file, so a required-companion module is visible (the laser
+    triad ActivateLaserNugget + LaserDraw + LaserState at a glance — finding 0050); (2) a concept-map that
+    points a VISIBLE property at its off-name controller (health bar -> <Geometry>); (3) with
+    `--check UNIT --models`, the compiled art graph — each draw's <Model> resolved to its
+    W3DContainer/Hierarchy/Mesh in the stream, flagging bone references that resolve against a SEPARATE FX
+    skeleton rather than the unit's main one (the cross-model miss behind the contrail retune). Layers 1-2
+    scan source only; layer 3 reads the stream index (not a full decompile)."""
     import subprocess, json as _json
     from collections import defaultdict
     cfg = read_config()
@@ -3144,8 +3327,11 @@ def cmd_footprint(args) -> int:
         cooc[a] = partners
 
     if args.json:
+        _hint = _concept_hint(kwl)
         print(_json.dumps({
             "keyword": kw, "sdk": sdk, "files_scanned": len(files),
+            "controlled_by": ({"controller": _hint[0], "note": _hint[1]} if _hint else None),
+            "draw_resolution": (_footprint_models_json(args) if getattr(args, "models", False) else None),
             "tags": [{"tag": t, "count": tag_count[t], "files": sorted(Path(f).name for f in tag_files[t])}
                      for t in tags_sorted],
             "attrs": [{"attr": a, "files": sorted(Path(f).name for f in attr_files[a])}
@@ -3157,6 +3343,9 @@ def cmd_footprint(args) -> int:
 
     print(f"footprint '{kw}' — element surface across the SDK authoring source")
     print(f"  ({sdk}; {len(files)} file(s) mention it)\n")
+    hint = _concept_hint(kwl)
+    if hint:
+        print(f"CONTROLLED BY (known, not named after '{kw}'):\n  → {hint[0]}\n    {hint[1]}\n")
     if tags_sorted:
         print(f"ELEMENT TYPES whose name contains '{kw}' ({len(tags_sorted)}):")
         w = max(len(t) for t in tags_sorted)
@@ -3198,6 +3387,12 @@ def cmd_footprint(args) -> int:
             print(f"  NOT IN THIS FILE : {', '.join(lacks) or '(none)'}")
             print("  (cross-file legs — e.g. a weapon's ActivateLaserNugget lives in the Weapon file — "
                   "won't show here; compare against the CO-OCCURRENCE list above.)")
+    if getattr(args, "models", False):
+        ufile, graph = _footprint_resolve_models(args)
+        if ufile is None:
+            print(f"\n--models: {graph}")
+        else:
+            _print_draw_models(graph, ufile)
     return 0
 
 
@@ -5886,9 +6081,16 @@ def main() -> int:
     fp = sub.add_parser("footprint", parents=[common],
                         help="map every element TYPE a keyword touches across the SDK source + how they co-occur "
                              "(surfaces required-companion modules like the laser triad — finding 0050)")
-    fp.add_argument("keyword", help="concept to map, e.g. laser, turret, upgrade, stealth")
+    fp.add_argument("keyword", help="concept to map, e.g. laser, turret, upgrade, stealth, health, trail")
     fp.add_argument("--check", metavar="UNIT",
-                    help="also report which of those element types a UNIT's own source file has vs lacks")
+                    help="also report which of those element types a UNIT's own source file has vs lacks "
+                         "(accepts a unit id OR a path to a source file)")
+    fp.add_argument("--models", action="store_true",
+                    help="with --check: resolve each draw's <Model> to its W3DContainer/Hierarchy/Mesh in the "
+                         "stream and show which skeleton every bone reference ACTUALLY resolves against — catches "
+                         "bones that live in a separate FX model, not the unit's main skeleton (needs --target/--stream)")
+    fp.add_argument("--target", help="installed mod/stream to resolve models against (for --models; default: auto)")
+    fp.add_argument("--stream", default="static_mod", help="stream to resolve models against (default: static_mod)")
     fp.add_argument("--json", action="store_true", help="emit a stable JSON report")
     fp.set_defaults(func=cmd_footprint)
     sc = _disc("schema", "show a stream's per-type schema hashes + where they DRIFT from our compiler")
