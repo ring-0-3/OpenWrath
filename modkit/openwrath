@@ -2271,6 +2271,61 @@ def _build_strings_big(spec, name, outdir, cfg, pack_big):
     return big
 
 
+def _xdg_cache_dir() -> Path:
+    """Per-user CACHE dir for large, reproducible intermediates openwrath can rebuild at will. XDG:
+    $XDG_CACHE_HOME/openwrath, else ~/.cache/openwrath. (Data openwrath PRODUCES lives in _xdg_data_dir;
+    this is throwaway-but-expensive-to-recompute.)"""
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / "openwrath"
+
+
+def _complete_stream_key(stream: str, bigs: list) -> str:
+    """Identity of an assembled COMPLETE stream. It is a pure function of the stream name, the base/patch
+    bigs it fills from (all READ-ONLY EA), and the assembler — so the cache self-invalidates when the game
+    is patched, a different overlay goes active, or assemble_complete_stream.py changes. Keyed on each big's
+    (resolved path, size, mtime_ns) + the assembler's content hash. Returns '' if anything can't be hashed
+    (→ caller must NOT cache), so a missing input is a safe cache-miss, never a wrong hit."""
+    import hashlib
+    h = hashlib.sha256()
+    h.update(b"complete-stream-v1\n")
+    h.update(stream.encode() + b"\n")
+    try:
+        h.update((LIB / "assemble_complete_stream.py").read_bytes())
+        for b in bigs:
+            st = Path(b).resolve().stat()
+            h.update(f"{Path(b).resolve()}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+    except OSError:
+        return ""
+    return h.hexdigest()[:32]
+
+
+def _complete_cache_ready(cache_dir: Path, stream: str) -> bool:
+    """A cached complete stream is usable only if ALL FOUR linked files are present (a half-written cache
+    would fail opaquely downstream — same rule as _apply_overrides._complete)."""
+    return all((cache_dir / f"{stream}.{ext}").exists() for ext in _STREAM_EXTS)
+
+
+def _save_complete_cache(comp: Path, cache_dir: Path, stream: str) -> None:
+    """Populate the cache from a freshly assembled complete stream, pruning any OTHER cached stream for the
+    same name so the cache stays bounded to ONE ~400 MB copy. Atomic-ish (temp dir + rename). Failure-safe:
+    a cache write that fails must never break the build."""
+    import shutil, tempfile
+    try:
+        root = cache_dir.parent
+        root.mkdir(parents=True, exist_ok=True)
+        for sib in root.glob(f"{stream}-*"):
+            if sib.resolve() != cache_dir.resolve():
+                shutil.rmtree(sib, ignore_errors=True)
+        tmp = Path(tempfile.mkdtemp(prefix="ow-ccache-", dir=str(root)))
+        for ext in _STREAM_EXTS:
+            shutil.copy2(comp / f"{stream}.{ext}", tmp / f"{stream}.{ext}")
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        tmp.rename(cache_dir)
+    except OSError as e:
+        vlog(f"  complete-stream cache: save skipped ({e})")
+
+
 def cmd_mod_build_local(args) -> int:
     """Assemble a COMPLETE, loadable static mod locally from the running patch's overlay + the user's
     edits. EA-derived (rides the patch overlay's bytes) → local-only, never shareable."""
@@ -2331,21 +2386,37 @@ def cmd_mod_build_local(args) -> int:
         dlog("[debug]   archived stream names: "
              + ", ".join(f"{ext}={archived[ext]}" for ext in _STREAM_EXTS if ext in archived))
         dlog(f"[debug]   version redirect: {ver_arch} = {_version_postfix(ver_bytes)!r}")
-        _extract_stream(big, archived, stream)                       # -> chain/static_mod.*
-        chain_prefixes = []
-        for cs in _STATIC_CHAIN:
-            cbig, carch, _, _ = _install_overlay_stream(cfg, cs)
-            print(f"  chain: {cbig.name} ({cs})")
-            dlog(f"[debug] chain big: {cbig} ({cs})")
-            _extract_stream(cbig, carch, cs)                         # -> chain/static_common*.*
-            chain_prefixes.append(str(chain / cs))
-        comp = work / "complete"
-        print("  assembling complete stream (filling deferred entries from the base chain)…")
-        r = subprocess.run(["python3", str(LIB / "assemble_complete_stream.py"), str(comp),
-                            str(chain / stream), *chain_prefixes], capture_output=True, text=True)
-        if not (comp / f"{stream}.manifest").exists():
-            sys.exit(f"error: complete-stream assembly failed:\n{r.stdout}{r.stderr}")
-        print("    " + (r.stdout.strip().replace("\n", "\n    ")))
+        # Locate the base-chain bigs up front (cheap) so the complete-stream cache can be keyed on them.
+        chain_bigs = [(cs, *_install_overlay_stream(cfg, cs)[:2]) for cs in _STATIC_CHAIN]
+        no_cache = bool(os.environ.get("OPENWRATH_NO_STREAM_CACHE")) or getattr(args, "no_stream_cache", False)
+        key = "" if no_cache else _complete_stream_key(stream, [big] + [cb for _, cb, _ in chain_bigs])
+        cache_dir = _xdg_cache_dir() / "complete-stream" / f"{stream}-{key}" if key else None
+        # The COMPLETE stream (patch overlay + base chain, NO user edits) is identical across rebuilds, so the
+        # ~24 s assembly is cached + reused. The splice reads `comp` and never mutates it, so a hit points
+        # `comp` straight at the cache (zero-copy). The key self-invalidates on a patch/overlay/assembler change;
+        # OPENWRATH_NO_STREAM_CACHE / --no-stream-cache forces a fresh assembly.
+        if cache_dir is not None and _complete_cache_ready(cache_dir, stream):
+            print(f"  complete stream: CACHE HIT — reusing {cache_dir.name} (base chain unchanged)")
+            dlog(f"[debug] complete-stream cache hit: {cache_dir}")
+            comp = cache_dir
+        else:
+            _extract_stream(big, archived, stream)                   # -> chain/static_mod.*
+            chain_prefixes = []
+            for cs, cbig, carch in chain_bigs:
+                print(f"  chain: {cbig.name} ({cs})")
+                dlog(f"[debug] chain big: {cbig} ({cs})")
+                _extract_stream(cbig, carch, cs)                     # -> chain/static_common*.*
+                chain_prefixes.append(str(chain / cs))
+            comp = work / "complete"
+            print("  assembling complete stream (filling deferred entries from the base chain)…")
+            r = subprocess.run(["python3", str(LIB / "assemble_complete_stream.py"), str(comp),
+                                str(chain / stream), *chain_prefixes], capture_output=True, text=True)
+            if not (comp / f"{stream}.manifest").exists():
+                sys.exit(f"error: complete-stream assembly failed:\n{r.stdout}{r.stderr}")
+            print("    " + (r.stdout.strip().replace("\n", "\n    ")))
+            if cache_dir is not None:
+                _save_complete_cache(comp, cache_dir, stream)
+                dlog(f"[debug] complete-stream cache saved: {cache_dir}")
 
         # 3. split REPLACE (id already in the complete stream — the common case) vs INSERT (new), + 0010 guard.
         stream_iids = {e["iid"] for e in parse_manifest(str(comp / f"{stream}.manifest"))}
@@ -6379,6 +6450,9 @@ def main() -> int:
                          "add-config line printed at the end to activate)")
     bl.add_argument("--no-check", dest="no_check", action="store_true",
                     help="skip the automatic pre-flight validation")
+    bl.add_argument("--no-stream-cache", dest="no_stream_cache", action="store_true",
+                    help="force a fresh complete-stream assembly instead of reusing the cached one "
+                         "(the cache is keyed on the read-only base/patch bigs; also OPENWRATH_NO_STREAM_CACHE)")
     bl.add_argument("--adopt-schema", dest="adopt_schema", action="store_true",
                     help="INSERT a new asset of a drifted type by adopting the overlay's schema hash "
                          "(verify in-game). Without this, drift aborts the build.")

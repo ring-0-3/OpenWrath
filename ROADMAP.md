@@ -684,12 +684,19 @@ anyone can *check*, not merely trust.
     that caused the trail overshoot). It echoes STRUCTURAL stream facts only — it computes **no** world positions
     (the verified transform math lives in the Blender path; not re-derived). Verified both ways on `NODVertigo`:
     base → ⚠ decoupled, re-anchored source → ✓ coupled.
-  - 📋 **`build-local` speed (profiled this session: ~116s = splice 62s + complete-stream assemble 24s + compile
+  - **`build-local` speed (profiled this session: ~116s = splice 62s + complete-stream assemble 24s + compile
     20s).** The splice runs `splice_asset.py` once per override, each rewriting the whole ~400 MB stream (N full
     copies); the complete-stream assemble is identical every build (pure function of the read-only base bigs); the
-    compile is 23 separate `dotnet` BAB startups. Planned: cache the complete stream (safe — no format-lib change);
-    a single batched splice pass behind a *batched==chained byte-identical* gate (touches the verified overlay
-    path, shared with `bake`); one BAB invocation over all sources.
+    compile is 23 separate `dotnet` BAB startups.
+    - ✅ **Complete-stream cache (DONE this session).** The assembled complete stream (patch overlay + base chain,
+      no user edits) is cached under `$XDG_CACHE_HOME/openwrath/complete-stream`, keyed on the read-only base/patch
+      bigs' (path,size,mtime) + the assembler's content hash, so it self-invalidates on a patch/overlay/assembler
+      change. A hit points `comp` straight at the cache (zero-copy — the splice never mutates it). Gated
+      byte-identical: cold vs warm builds produced the same output big (sha `1b76ea3c…`); ~122s → ~95s.
+      `--no-stream-cache` / `OPENWRATH_NO_STREAM_CACHE` forces a fresh assembly.
+    - 📋 Single batched splice pass (one read/write instead of N full-400 MB copies) via a shared `linked_stream`
+      core both single-asset CLIs reuse — behind the same byte-identical gate (touches the verified overlay path,
+      shared with `bake`). 📋 Parallelize the per-source compiles (independent, own outdir; BAB takes one doc each).
   - 📋 **Targeted draw-bone override (don't rewrite the whole draw).** Simultaneous per-slot bones required overriding
     the `ScriptedModelDraw` — either copy ~190 lines or risk a minimal replacement. A helper that patches **only** the
     `WeaponFireFXBone`/`WeaponLaunchBone` mappings of a slot (leaving the rest of the draw intact) would be safer.
