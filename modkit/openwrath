@@ -3823,6 +3823,95 @@ def cmd_frames(args) -> int:
     return 0
 
 
+def cmd_model_clone(args) -> int:
+    """Mint a brand-NEW model graph by cloning a shipped one to a new id stem — the donor is never
+    touched. Decompiles the donor's W3DContainer graph (its Hierarchy + Mesh/CollisionBox sub-objects),
+    clones every id + INTERNAL cross-reference to <new-stem> via lib/clone_model (invariant 3; shared
+    FXShader/texture refs are left verbatim), and writes the new-id XML sources into a mod project's src/.
+    The result compiles to NEW assets (ids absent from the base stream -> the build's insert path), so a
+    new unit can reference its OWN model without overriding the donor. Animations are NOT cloned here (a
+    later rung) — author the new GameObject without AnimationStates for now."""
+    import tempfile, os as _os
+    sys.path.insert(0, str(LIB))
+    import clone_model
+    wx = _w3x()
+
+    container_id = args.container
+    new_stem = args.new_stem
+    donor_stem = args.donor_stem or container_id.rsplit("_", 1)[0]   # NUATKBIKE_SKN -> NUATKBIKE
+    stream = args.stream or "static_common"
+    proj = Path(args.project).resolve()
+    srcdir = proj / "src"
+    if not srcdir.is_dir():
+        sys.exit(f"error: no src/ in project {proj} — scaffold it first with `openwrath mod new`.")
+
+    def capture(inst, typ):
+        """Decompile ONE asset (reusing the verified inspect path) and capture it losslessly via w3x_xml."""
+        xml = _inspect_to_xml(args.target, stream, inst, typ)
+        if xml is None:
+            return None
+        fd, p = tempfile.mkstemp(suffix=".xml", prefix="ow-clone-")
+        try:
+            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(xml)
+            return wx.capture_asset(p)
+        finally:
+            _os.unlink(p)
+
+    print(f"cloning model graph {container_id} ({donor_stem} -> {new_stem}) from stream '{stream}'")
+    cont = capture(container_id, "W3DContainer")
+    if cont is None:
+        sys.exit(f"error: could not decompile W3DContainer '{container_id}' from stream '{stream}' "
+                 f"(check the name with `openwrath find {container_id}` and try --stream).")
+    # Discover the graph members WITH their types straight from the container node (Hierarchy attr,
+    # Mesh / CollisionBox leaf refs). Preserve order and de-dup.
+    hier_id = cont.node.attrib.get("Hierarchy")
+    mesh_ids: list = []
+    cbox_ids: list = []
+
+    def _walk(n):
+        if n.tag == "Mesh" and n.text and n.text not in mesh_ids:
+            mesh_ids.append(n.text)
+        if n.tag == "CollisionBox" and n.text and n.text not in cbox_ids:
+            cbox_ids.append(n.text)
+        for c in n.children:
+            _walk(c)
+
+    _walk(cont.node)
+    members = [cont]
+    for mid, typ in ([(hier_id, "W3DHierarchy")] if hier_id else []) + \
+                    [(m, "W3DMesh") for m in mesh_ids] + [(c, "W3DCollisionBox") for c in cbox_ids]:
+        cap = capture(mid, typ)
+        if cap is None:
+            sys.exit(f"error: could not decompile {typ} '{mid}' (graph member of {container_id}).")
+        members.append(cap)
+    vlog(f"  graph: 1 container + {1 if hier_id else 0} hierarchy + {len(mesh_ids)} mesh + "
+         f"{len(cbox_ids)} collision-box")
+
+    try:
+        cloned, id_map = clone_model.clone_graph(members, donor_stem, new_stem)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    dangling = clone_model.dangling_internal_refs(cloned)
+    if dangling:
+        sys.exit(f"error: cloned graph has unresolved internal refs {sorted(dangling)} — a referenced "
+                 f"member was not decompiled (incomplete capture). Refusing to write a broken graph.")
+
+    written = []
+    for c in cloned:
+        fn = c.asset_id.replace(".", "_") + ".xml"      # compound mesh id -> safe filename
+        (srcdir / fn).write_text(wx.serialize_capture(c), encoding="utf-8")
+        written.append(fn)
+    print(f"  wrote {len(written)} new-id source(s) into {srcdir}:")
+    for o, n in id_map.items():
+        print(f"    {o}  ->  {n}")
+    print(f"\n  new model container: {id_map[container_id]}")
+    print(f"  reference it from the new GameObject's Draw <Model Name=\"{id_map[container_id]}\" /> "
+          f"and `<Include source=\"ART:{id_map[container_id]}.w3x\"/>` is NOT needed — the sources are "
+          f"compiled directly from src/.")
+    return 0
+
+
 def _default_stringhashes(cfg: dict) -> str | None:
     """StringHashes.xml to feed the decompiler/harness: the configured one if present, else the
     XDG default that `gen-stringhashes` writes if it exists, else None (omit). No personal path."""
@@ -6565,6 +6654,24 @@ def main() -> int:
     blv.add_argument("--no-cache", dest="no_cache", action="store_true",
                      help="bypass the extracted-stream cache (always re-extract)")
     blv.set_defaults(func=cmd_blender_view)
+
+    # model: mint NEW model assets (clone a shipped graph to a new id stem — the donor is untouched)
+    mdl_g = sub.add_parser("model", parents=[common],
+                           help="author model assets — clone a shipped model graph to a brand-new id "
+                                "stem so a new unit can carry its own art without patching the donor"
+                           ).add_subparsers(dest="mdcmd", required=True)
+    mcl = mdl_g.add_parser("clone", parents=[common],
+                           help="clone a W3DContainer graph (Hierarchy + Mesh/CollisionBox) to a NEW id "
+                                "stem and write the new-id sources into a mod project's src/")
+    mcl.add_argument("project", help="mod project dir to write the new-id sources into (needs src/)")
+    mcl.add_argument("container", help="donor W3DContainer id, e.g. NUATKBIKE_SKN")
+    mcl.add_argument("new_stem", help="new id stem for the clone, e.g. NUPROWLER")
+    mcl.add_argument("--donor-stem", dest="donor_stem",
+                     help="donor id stem to replace (default: the container id up to its last '_', "
+                          "e.g. NUATKBIKE_SKN -> NUATKBIKE)")
+    mcl.add_argument("--stream", help="base stream to decompile the donor from (default: static_common)")
+    mcl.add_argument("--target", help="installed mod to read the stream from (default: auto-locate)")
+    mcl.set_defaults(func=cmd_model_clone)
 
     # texture: the Blender edit -> in-game loop's authoring front (stated-tier; finding 0030 route)
     tex_g = sub.add_parser("texture", parents=[common],
