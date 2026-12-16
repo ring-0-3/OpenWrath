@@ -675,15 +675,15 @@ anyone can *check*, not merely trust.
   - ✅ **Three retarget-workflow diagnostics — catch silent authoring traps BEFORE a ~2-min build (DONE this
     session).** All reuse existing authorities (the shared `_parse_xml`; the Blender addon's `w3x_xml` parser,
     imported not re-derived; `cmd_inspect`'s decompile path) and are pure-function-cored + CI-unit-tested on
-    synthetic fixtures. (a) `openwrath weapon-audit <paths>` — a source-only lint for two in-game-verified
-    gotchas nothing errors on (finding 0052): a weapon fired by `WeaponFireSpecialAbilityUpdate` that relies on
-    `PreAttackFX` (that path **ignores** it — use `FireFX`), and radius damage whose affiliation scope / filters
-    leave neutral tiberium in range (the collateral that ate tiberium). (b) `openwrath frames <unit>` — a
-    **render-frame tracer**: shows which pivot each draw rides and flags a mesh + an FX draw riding *different*
-    pivots (the contrail-vs-mesh tilt), plus every non-unit `FixupMatrix` diagonal (the 1.25 on `BONE_NUVERT01`
-    that caused the trail overshoot). It echoes STRUCTURAL stream facts only — it computes **no** world positions
-    (the verified transform math lives in the Blender path; not re-derived). Verified both ways on `NODVertigo`:
-    base → ⚠ decoupled, re-anchored source → ✓ coupled.
+    synthetic fixtures. (a) `openwrath weapon-audit <paths>` — a source-only lint for two authoring gotchas
+    nothing errors on (finding 0052): a weapon fired by `WeaponFireSpecialAbilityUpdate` that relies on
+    `PreAttackFX` (EA's shipped special weapons declare `FireFX` — match that pattern), and radius damage whose
+    declared affiliation scope / filters leave neutral tiberium in range (the neutral-collateral case). (b)
+    `openwrath frames <unit>` — a **render-frame tracer**: shows which pivot each draw is anchored to and flags
+    a mesh + an FX draw anchored to *different* pivots, plus every non-unit `FixupMatrix` diagonal (stored
+    values). It echoes STRUCTURAL stream facts only — it computes **no** world positions and does not model
+    runtime behavior (the pivot-composition math lives in the Blender path; not re-derived). Verified both ways
+    on `NODVertigo`: base → ⚠ different pivots, re-anchored source → ✓ one anchor.
   - **`build-local` speed (profiled this session: ~116s = splice 62s + complete-stream assemble 24s + compile
     20s).** The splice runs `splice_asset.py` once per override, each rewriting the whole ~400 MB stream (N full
     copies); the complete-stream assemble is identical every build (pure function of the read-only base bigs); the

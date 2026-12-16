@@ -2782,8 +2782,8 @@ def _roots(*fragments):
 
 def test_weapon_audit_special_fx_flags_preattackfx():
     """#3 (finding 0052): a weapon fired by WeaponFireSpecialAbilityUpdate that relies on PreAttackFX is
-    WARNed (that path ignores it); FireFX is OK; both is a NOTE; an undeclared weapon is INFO. Cross-file:
-    the updater and the weapon can be in different roots."""
+    WARNed (EA's shipped special weapons declare FireFX); FireFX is OK; both is a NOTE; an undeclared weapon
+    is INFO. Cross-file: the updater and the weapon can be in different roots."""
     roots = _roots(
         '<GameObject id="U"><Behaviors>'
         '<WeaponFireSpecialAbilityUpdate id="Upd_Bad" SpecialWeapon="WBad"/>'

@@ -3453,7 +3453,7 @@ def _localname(el) -> str:
 
 
 # KindOf categories that are NEUTRAL-owned by default and so are the classic radius-damage collateral
-# (the EMP that ate tiberium — finding 0052). A HINT list for ONE caution, never an engine rule: the
+# (the neutral-collateral case — finding 0052). A HINT list for ONE caution, never an engine rule: the
 # audit echoes the source's own Include/Exclude verbatim and only raises a flag.
 _NEUTRAL_COLLATERAL = ("TIBERIUM", "TIBERIUM_FIELD", "CRYSTALS")
 _FILTER_TAGS = ("SpecialObjectFilter", "ObjectFilter", "Filter")
@@ -3482,8 +3482,9 @@ def _weapons_and_special_fires(roots):
 
 
 def _audit_special_fx(weapons, special):
-    """#3 — a weapon fired via WeaponFireSpecialAbilityUpdate IGNORES PreAttackFX; its FX must be FireFX
-    (the rage-generator miss, finding 0052). One finding per special-fired weapon. Pure."""
+    """#3 — EA's shipped special-ability weapons declare their FX as FireFX, not PreAttackFX (finding 0052).
+    This flags a special-fired weapon that relies on PreAttackFX with no FireFX, so you can match the shipped
+    pattern. A caution drawn from shipped data, not an asserted engine rule. One finding per weapon. Pure."""
     out = []
     for wid, updater in sorted(special.items()):
         w = weapons.get(wid)
@@ -3495,12 +3496,12 @@ def _audit_special_fx(weapons, special):
         pre, fire = w.get("PreAttackFX"), w.get("FireFX")
         if pre and not fire:
             out.append({"weapon": wid, "level": "warn", "updater": updater,
-                        "msg": f'sets PreAttackFX="{pre}" and no FireFX. Special-ability fire IGNORES '
-                               f'PreAttackFX — the FX will not play. Move it to FireFX.'})
+                        "msg": f'sets PreAttackFX="{pre}" and no FireFX. EA\'s shipped special-fired weapons '
+                               f'declare FireFX, not PreAttackFX — move it to FireFX to match the shipped pattern.'})
         elif pre and fire:
             out.append({"weapon": wid, "level": "note", "updater": updater,
-                        "msg": f'has both PreAttackFX="{pre}" and FireFX="{fire}"; only FireFX plays on '
-                               f'special-ability fire.'})
+                        "msg": f'has both PreAttackFX="{pre}" and FireFX="{fire}"; FireFX matches the shipped '
+                               f'special-fire pattern.'})
         else:
             out.append({"weapon": wid, "level": "ok", "updater": updater,
                         "msg": f'FireFX={fire or "(none set)"}; PreAttackFX not relied on.'})
@@ -3526,9 +3527,10 @@ def _nugget_filters(nug):
 def _audit_radius_hits(weapons):
     """#4 — summarize who each weapon's radius nuggets reach: RadiusDamageAffects (affiliation scope) + each
     nugget's Radius/DamageType and its Include/Exclude, plus ONE caution when neutral tiberium/civilians are
-    in scope and nothing excludes or 0%-scales them (the collateral that ate tiberium, finding 0052). Echoes
-    the source verbatim; the lone semantic claim — an affiliation scope not naming NEUTRALS spares neutral
-    objects — was verified in-game this session. Pure."""
+    in scope and nothing excludes or 0%-scales them (the neutral-collateral case, finding 0052). Reads the
+    source's declared RadiusDamageAffects + filters verbatim and reports that set membership (a data fact: are
+    the neutral KindOf names inside the declared scope and not filtered out). It does not model the engine.
+    Pure."""
     out = []
     for wid, w in sorted(weapons.items()):
         rda = w.get("RadiusDamageAffects")
@@ -3547,10 +3549,10 @@ def _audit_radius_hits(weapons):
         unprotected = [k for k in _NEUTRAL_COLLATERAL if k not in protected]
         caution = None
         if any(n["radius"] for n in nuggets) and not scope_spares_neutral and unprotected:
-            caution = (f'radius nuggets with RadiusDamageAffects="{rda or "(unset → engine default)"}" and no '
-                       f'Exclude / 0%-scalar for {", ".join(unprotected)}: neutral tiberium/civilians in range '
-                       f'may be destroyed. Fix: RadiusDamageAffects="ENEMIES" (verified in-game, finding 0052), '
-                       f'or Exclude those kinds.')
+            caution = (f'radius nuggets with RadiusDamageAffects="{rda or "(unset)"}" and no Exclude / '
+                       f'0%-scalar for {", ".join(unprotected)}: those neutral kinds are inside the declared '
+                       f'scope and not filtered out (finding 0052). To scope them out, drop NEUTRALS from '
+                       f'RadiusDamageAffects or Exclude those kinds.')
         out.append({"weapon": wid, "radius_damage_affects": rda, "nuggets": nuggets, "caution": caution})
     return out
 
@@ -3580,9 +3582,10 @@ def _collect_source_roots(paths):
 
 
 def cmd_weapon_audit(args) -> int:
-    """Source-only weapon audit — two in-game-verified gotchas that NOTHING errors on, from finding 0052:
-      (#3) a weapon fired via WeaponFireSpecialAbilityUpdate uses PreAttackFX (silently IGNORED — use FireFX);
-      (#4) a radius weapon whose affiliation scope / filters leave neutral tiberium in range (collateral).
+    """Source-only weapon audit — two authoring gotchas that NOTHING errors on (finding 0052):
+      (#3) a weapon fired via WeaponFireSpecialAbilityUpdate relies on PreAttackFX (EA's shipped special weapons
+           use FireFX — match that pattern);
+      (#4) a radius weapon whose declared affiliation scope / filters leave neutral tiberium in range (collateral).
     Reads ONLY the XML sources you point it at (files or dirs) — no stream, no decompile. Cross-file wiring
     (a unit's WeaponFireSpecialAbilityUpdate naming a weapon in another file) resolves when both are in the
     scanned set, so point it at your mod's src dir. Parsing + both audits reuse the shared _parse_xml and are
@@ -3702,12 +3705,12 @@ def _fixup_diag(pivot):
 
 
 def _frame_anchors(graph, hierarchy, containers):
-    """Pure: which pivot each draw rides, and whether draws DECOUPLE (ride different pivots). Rules, from
-    finding 0052 — no transform math, only name/index lookups:
-      * a draw with AttachToBoneInAnotherModule rides that named bone in the primary skeleton (animated);
-      * a draw WITHOUT attach whose own container references the SAME skeleton as the main draw rides its
-        mesh SubObject's BoneIndex pivot (so a skin placed at BoneIndex 0 = the static root);
-      * any other no-attach draw (its own/other skeleton) rides the drawable ROOT (static) — pivot 0.
+    """Pure: which pivot each draw is anchored to, and whether draws use different pivots. Rules, from
+    finding 0052 — no transform math, only name/index lookups into the asset:
+      * a draw with AttachToBoneInAnotherModule anchors to that named bone in the primary skeleton;
+      * a draw WITHOUT attach whose own container references the SAME skeleton as the main draw anchors to its
+        mesh SubObject's BoneIndex pivot (a skin placed at BoneIndex 0 anchors to the root pivot);
+      * any other no-attach draw (its own/other skeleton) anchors to the drawable ROOT — pivot 0.
     `containers` maps a draw <Model> name -> wx.Container (only needed for same-skeleton no-attach draws)."""
     pivots = hierarchy.pivots if hierarchy else []
     by_name = {p.name.lower(): i for i, p in enumerate(pivots)}
@@ -3732,7 +3735,7 @@ def _frame_anchors(graph, hierarchy, containers):
                     if so.render_kind == "Mesh":
                         anchors.append({"index": so.bone_index, "pivot": pname(so.bone_index),
                                         "via": f'{so.sub_object_id} @BoneIndex {so.bone_index}'})
-        if not anchors:                          # no attach, own/other skeleton -> drawable root (static)
+        if not anchors:                          # no attach, own/other skeleton -> drawable root pivot 0
             anchors.append({"index": 0, "pivot": pname(0), "via": "drawable root (no attach)"})
         seen, deduped = set(), []                # one model can repeat across ModelConditionStates
         for a in anchors:
@@ -3746,8 +3749,8 @@ def _frame_anchors(graph, hierarchy, containers):
 
 
 def _nonunit_fixups(hierarchy):
-    """Pivots whose FixupMatrix diagonal is not (1,1,1): a scale applied to skin bound to that pivot (and,
-    as the 1.25 on BONE_NUVERT01 showed in-game, inherited by a model attached there). Stored values, echoed."""
+    """Pivots whose stored FixupMatrix diagonal is not (1,1,1). Stored values, echoed verbatim — this reports
+    the numbers the asset carries and does not interpret how the engine applies them at runtime."""
     out = []
     for i, p in enumerate(hierarchy.pivots):
         diag = _fixup_diag(p)
@@ -3757,12 +3760,11 @@ def _nonunit_fixups(hierarchy):
 
 
 def cmd_frames(args) -> int:
-    """Render-FRAME tracer (finding 0052): shows which pivot each of a unit's draws rides, so a mesh and an
-    FX/other draw that follow DIFFERENT pivots — the contrail-vs-mesh TILT that cost a whole session — are
-    visible BEFORE a ~2-min build + in-game launch. Also prints every non-unit FixupMatrix diagonal (the 1.25
-    on BONE_NUVERT01 that caused the trail overshoot). Reads STRUCTURAL facts from the compiled stream via the
-    shared decompile + the shared w3x_xml parser (invariant 3); it computes NO world positions — the verified
-    transform math lives in the Blender import path and is not re-derived here."""
+    """Render-FRAME tracer (finding 0052): shows which pivot each of a unit's draws is anchored to, so a mesh
+    and an FX/other draw anchored to DIFFERENT pivots are visible before a build. Also prints every non-unit
+    FixupMatrix diagonal (stored values). Reads STRUCTURAL facts from the compiled stream via the shared
+    decompile + the shared w3x_xml parser (invariant 3); it computes NO world positions and does not model the
+    engine — the pivot-composition math lives in the Blender import path and is not re-derived here."""
     import json as _json
     cfg = read_config()
     (sdk,) = _need(cfg, "sdk")
@@ -3796,25 +3798,24 @@ def cmd_frames(args) -> int:
         return 0
     print(f"render-frame trace — {Path(ufile).name}")
     print(f"  primary skeleton: {prim}  ({len(hierarchy.pivots)} pivots)\n")
-    print("DRAW ANCHORS (which pivot each draw rides):")
+    print("DRAW ANCHORS (which pivot each draw is anchored to):")
     for r in anchors["rows"]:
         label = r["tag"] + (f" id={r['id']}" if r["id"] else "")
         for a in r["anchors"]:
             piv = a["pivot"] or f"<unresolved {a['index']}>"
-            note = (" [ROOT — static model frame]" if a["index"] == 0
-                    else " [non-root — moves with animation/bank]" if a["index"] is not None else "")
+            note = (" [root pivot (index 0)]" if a["index"] == 0
+                    else " [non-root pivot]" if a["index"] is not None else "")
             print(f"  {label}: {a['via']}  →  pivot {a['index']} {piv}{note}")
     if anchors["decoupled"]:
         names = ", ".join(f"{i}:{hierarchy.pivots[i].name}" for i in anchors["distinct_anchor_pivots"]
                           if 0 <= i < len(hierarchy.pivots))
-        print(f"\n  ⚠ DECOUPLED — draws ride DIFFERENT pivots ({names}). A draw on a non-root pivot follows that\n"
-              f"    bone's animation/bank while a draw on ROOT (pivot 0) stays in the static model frame, so they\n"
-              f"    drift apart (the contrail-vs-mesh tilt, finding 0052). To couple them, anchor both to the SAME\n"
-              f"    pivot: drop/add AttachToBoneInAnotherModule, or match the mesh's SubObject BoneIndex.")
+        print(f"\n  ⚠ DIFFERENT PIVOTS — these draws are anchored to different pivots ({names}), so they do not\n"
+              f"    share a common anchor in the asset (finding 0052). To give them one anchor, make the anchors\n"
+              f"    match: drop/add AttachToBoneInAnotherModule, or match the mesh's SubObject BoneIndex.")
     else:
         print("\n  ✓ all draw anchors ride the same pivot — coupled.")
     if fixups:
-        print("\nNON-UNIT FixupMatrix diagonals (scale geometry in that pivot's frame — the trail overshoot):")
+        print("\nNON-UNIT FixupMatrix diagonals (stored values, echoed verbatim):")
         for f in fixups:
             print(f"  pivot {f['index']:>3} {f['pivot']:<16} fixup-diag {tuple(round(x, 4) for x in f['fixup_diag'])}")
     print("\n  (structural facts from the compiled stream via the shared decompile + w3x_xml; NO world\n"
@@ -6507,8 +6508,8 @@ def main() -> int:
     tr.add_argument("asset", help="instance name, e.g. NODAvatar")
     tr.add_argument("--depth", type=int, default=3, help="how deep to walk (default 3)")
     tr.set_defaults(func=cmd_trace)
-    frm = _disc("frames", "render-frame tracer: which pivot each of a unit's draws rides, flagging a mesh and "
-                          "an FX draw that ride different pivots (the contrail-vs-mesh tilt) + non-unit fixup scales")
+    frm = _disc("frames", "render-frame tracer: which pivot each of a unit's draws is anchored to, flagging a "
+                          "mesh and an FX draw anchored to different pivots + non-unit fixup diagonals (stored)")
     frm.add_argument("unit", help="unit id (e.g. NODVertigo) or a path to its source file")
     frm.add_argument("--json", action="store_true", help="emit a stable JSON report")
     frm.set_defaults(func=cmd_frames)
