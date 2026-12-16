@@ -155,6 +155,10 @@ def gate_add(wd):
           f"added pivot is parented to ROOT(0), parent<child (parent={piv[ei].parent}, idx={ei})")
     check(names[:3] == ["ROOT", "SPINE", "ARM"] and [piv[i].parent for i in range(3)] == [-1, 0, 1],
           "the original three pivots keep their order + parents (added bone didn't disturb them)")
+    # The schema requires a <FixupMatrix> on EVERY pivot, so an ADDED bone must carry one or the
+    # hierarchy fails to compile (a fire/attach bone authored in Blender). Default is identity.
+    check(piv[ei].fixup == wx.identity_fixup(),
+          f"the added pivot carries the identity FixupMatrix (schema-required) (fixup={piv[ei].fixup})")
 
 
 def gate_remove(wd):

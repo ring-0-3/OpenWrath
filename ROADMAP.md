@@ -605,9 +605,97 @@ anyone can *check*, not merely trust.
   oracle); BYO/zero-EA holds — characterize the format, reimplement clean, ship **nothing** of theirs; credit the
   source. Each examined mod → a dated finding that promotes a type in COVERAGE. Design:
   **[docs/design/community-mods-as-frontier-reference.md](docs/design/community-mods-as-frontier-reference.md)**.
+- 📋 **Authoring helper tools — from the external-model retarget experience** (replace a KW unit with a user-made
+  Blender model: Kaguyan ship → Nod Vertigo, incl. new fire bones + a rapid dual laser). Each item is a concrete
+  friction point hit end-to-end; the goal is that the **user** can do this in Blender without re-deriving engine
+  conventions or guessing coordinates. Ordered by pain × reuse:
+  - 📋 **Whole-model uniform resize (one lever, consistent).** Resizing a rigged unit means scaling the mesh **and**
+    the skeleton **and** the collision box together (degree-1 homogeneity: positions ×S, directions/weights/rotations
+    untouched). `tools/scale-model.py` already does this for a decoded model, but the Blender *retarget* path scaled
+    only the mesh — so the fire bones ended up at 1/10 scale near the origin and the collider didn't match. Make
+    whole-model scale a **first-class step**: a `openwrath model scale <factor>` and a Blender **operator** that scale
+    mesh + hierarchy + collision in lockstep. (The GameObject `Scale` attribute does NOT resize an aircraft's drawable
+    — mesh-level scale is the real lever; capture that in the tool so nobody rediscovers it.)
+  - 📋 **Model orientation inspector + re-orient/bake.** The nose axis had to be rediscovered by trial (the ship's
+    forward was +X, not the assumed +Y). `openwrath model inspect` should report bounds, the **likely forward axis**
+    (longest / pointy end), and symmetry; a `--yaw/--pitch` (CLI) or Blender operator should rotate **and bake** so
+    the model faces the engine's forward convention. Removes the orientation guesswork + relaunch cycles.
+  - 📋 **Bone-placement preview (render-to-place, no game relaunch).** Placing fire/attach bones blind by coordinate
+    is the slowest loop. This session hand-built a Blender render of the mesh with marker spheres (top/side/front +
+    axis cones) to see where a bone lands — that should be a built-in: `openwrath model preview [--bone x,y,z ...]`.
+    For the **user**, the natural flow is placing the bone in Blender's viewport directly; the round-trip for that
+    already works (add/move pivots, findings 0040/0047) — so the preview tool mainly serves the headless/CLI path and
+    quick iteration.
+  - 📋 **"Add weapon fire bone" Blender operator + the routing convention, documented.** Routing a weapon to bones is
+    an undocumented engine convention: `WeaponLaunchBone BoneName="FX_X"` resolves as **prefix + 2-digit barrel**
+    (`FX_GUN`→`FX_GUN01/02`), falling back to the exact name; **simultaneous** fire needs multiple PRIMARY hardpoints
+    each keyed by `WeaponSlotID` to a **specific** bone in the draw module (the Redeemer's trick). An operator that
+    creates a correctly-named fire bone at the 3D cursor and (optionally) wires the draw-module `WeaponFireFXBone` /
+    `WeaponLaunchBone` mapping would make multi-barrel/simultaneous weapons a few clicks instead of hand-XML.
+  - 📋 **GameObject stat/behavior override helper (no hand-wrapped XML).** Every tweak — `MaxHealth`, weapon swap,
+    remove intrinsic stealth, stop circling, swap to a hover locomotor — meant hand-writing a `joinAction` override
+    **inside the correct wrapper** (`<Draws>`/`<Behaviors>`/`<Body>`/`<AI>`), with "unexpected module in GameObject"
+    when the wrapper was wrong. A `openwrath unit set <id> --health N --weapon W --scale S …` that emits the correctly
+    wrapped sparse override would remove a whole class of schema errors.
+  - 📋 **Weapon/locomotor clone-and-tweak helper.** The rapid laser was a hand-copy of `NODWarmechTriPointLaser1`
+    with every timing ÷8 and the aim widened. `openwrath weapon clone <src> --as <name> --fire-rate x8 --aim 180d`
+    (scales `PreAttackDelay`/`FiringDuration`/`ClipReloadTime`) — and the same for locomotors (hover/speed) — turns a
+    careful manual copy into one command.
+  - 📋 **One-shot "make this unit fire a laser" operation + the cross-file triad lint (finding 0050).** A laser
+    BEAM needs a 3-part `LaserId`-keyed triad spread across three places — `ActivateLaserNugget` (weapon),
+    `LaserDraw` (`<Draws>`), and the easily-missed **`<LaserState>` behavior** (`<Behaviors>`) — and omitting the
+    last draws **no beam with no error** (cost ~a dozen rebuilds + two mapping agents this session). A
+    `openwrath unit make-laser <unit> --slot N` helper should add all three legs with matching ids atomically;
+    and a lint should warn when a `LaserDraw`/`ActivateLaserNugget` `LaserId` has no matching `LaserState`. This
+    is the archetype of the broader principle below.
+  - 📋 **PRINCIPLE: graduate every solved engine rabbit-hole from "a finding we remember" to "a button that does
+    it right."** The seamless modder front-end's core value is that nobody re-derives these undocumented
+    cross-file engine semantics (overlay recipe, projectile stream order, texture D-twin, the laser triad, …).
+    Map once, bury in one operation; keep it transparent/decomposable (see memory `convenience-wraps-cli-never-replaces`).
+  - ✅ **"Element footprint" tool — show every element type a concept touches + how they co-occur (DONE this
+    session).** `openwrath footprint <keyword> [--check UNIT|file] [--json]` scans the SDK authoring source and
+    reports every element TYPE whose name carries the keyword, how many files each is in, the matching attributes,
+    and — the payload — **which types co-occur in the same file** (likely required companions). The core pain this
+    session was having no way to SEE that "a laser" spans `ActivateLaserNugget` (weapon) + `LaserDraw` (`<Draws>`)
+    + `LaserState` (`<Behaviors>`). `footprint laser` now prints *"a file with LaserDraw also has: LaserState
+    (20/33), SweepingLaserState (8/33)"*, and `--check <unit-or-mod-file>` reports *HAS: LaserDraw / NOT IN THIS
+    FILE: LaserState* — **verified to flag the exact pre-fix Vertigo bug** (finding 0050). Next (the heavier
+    variant): learn co-occurrence from decompiled SHIPPED units (cross-file, so the weapon's nugget counts too)
+    and turn the companion check into the lint named above. Generalizes to every required-companion trap.
+  - 📋 **Targeted draw-bone override (don't rewrite the whole draw).** Simultaneous per-slot bones required overriding
+    the `ScriptedModelDraw` — either copy ~190 lines or risk a minimal replacement. A helper that patches **only** the
+    `WeaponFireFXBone`/`WeaponLaunchBone` mappings of a slot (leaving the rest of the draw intact) would be safer.
+  - 📋 **Reference-check: register a mod's OWN new assets before validating.** The pre-flight flags a brand-new
+    `WeaponTemplate` referenced by a GameObject **in the same mod** as a hard `[error]` (its reference scope doesn't
+    know about not-yet-shipped intra-mod assets), forcing `--no-check`. The checker should collect the mod's declared
+    asset ids first, so a new weapon/locomotor/bone isn't a false error. (Low effort, removes a confusing gate.)
+  - ✅ **Added-bone `FixupMatrix` default (DONE this session).** A bone authored in Blender had no `FixupMatrix`, which
+    the schema requires on every pivot → the hierarchy failed to compile. Fixed with a shared `w3x_xml.identity_fixup()`
+    used on the add-bone export path, guarded by the skeleton structural-edit gate. Adding fire/attach bones now
+    compiles end-to-end.
 
 ## Packaging & docs
 - 📋 **Nix flake** + reproducible, cross-distro builds (bring-your-own game data; ship no game content).
+- 📋 **Native-Windows pillar — adoption (later).** The entire C&C modding community (and C&C:Online) is on Windows;
+  today OpenWrath runs there only via **WSL**, whose setup is the #1 friction point real users hit (community
+  feedback, 2026-11-28). Removing it is the biggest adoption lever. **Crucially this is NOT a rewrite/migration** —
+  OpenWrath *is* a Windows tool (EA's BinaryAssetBuilder) ported **to** Linux, so the core is already cross-platform:
+  the **.NET compiler/decompiler runs on Windows natively** (`dotnet`, invoked via argv lists / `_dotnet_env`, no
+  `shell=True`), the **Python modkit is ~80% there** (already has `sys.platform`/`is_wsl()`/`%USERPROFILE%`/`.exe`
+  branches from the `projects_dir` work), and the **Blender add-on is cross-platform** (shells to the CLI). The 14
+  bash scripts (dev/test **gates**, ~1.7k lines) are **not on the end-user path** — they don't block a Windows user.
+  **The actual short break-list for a native-Windows *end-user* path:** (a) replace ~3 POSIX shell-outs in the modkit
+  — `pgrep` (game-running check), `grep -rlF` (SDK search) — with cross-platform Python; (b) `python3` →
+  `sys.executable`/`python` for the lib-script calls; (c) end-to-end Windows-path verification; (d) a **clean
+  installer** bundling the dotnet runtime + Python + the CLI (the long pole — and what makes it feel "simple"). Honest
+  estimate: a **bounded few-days-to-~2-weeks**, long pole = Windows testing + packaging, not code.
+  **Sequencing / discipline:** this is **DX/adoption, not frontier/capability** — it competes with the
+  skeleton/shader/content-authoring pillars, so it's deliberately **later**, for when a releasable/adoptable tool is
+  the priority. Do it **spike-first** (run the modkit on a Windows VM, enumerate exactly what breaks — turns the
+  estimate from a guess into a number; the project's recon-before-building rule). **Cheaper near-term lever meanwhile:**
+  a one-command **WSL bootstrap** (installs dotnet + Python + OpenWrath inside WSL, writes the config) kills ~80% of the
+  setup friction for ~a day, without a platform port. Keep the CLI the full-power surface on every platform
+  (per the "great docs over a hidden simple mode" non-goal below) — Windows gets the *same* tool, not a lesser one.
 - 🔧 **Docs & tutorials** — the "Understanding OpenWrath" concept guide (`docs/`) now runs big picture → asset
   streams → authoring XML → references/import graph; next are the decompiler chapter and "your first mod." A
   teaching layer so the format is *understood*, not hoarded.

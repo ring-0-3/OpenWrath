@@ -175,6 +175,20 @@ class Pivot:
     fixup: Optional[list[float]] = None           # 16 floats M00..M33 (row attrs), if present
 
 
+def identity_fixup() -> list[float]:
+    """The default FixupMatrix for an ADDED pivot (no fixup was stashed on import). The schema
+    requires a ``<FixupMatrix>`` on EVERY pivot, so a bone authored in Blender (a new fire/attach
+    bone) needs one or the hierarchy fails to compile. The W3D FixupMatrix is the per-pivot
+    geometry fixup used only when SKIN geometry is bound to that pivot; a fresh fire/attach bone has
+    none bound, so identity (M00=M11=M22=1, everything else 0 — EA stores M33=0, a 4x3 in a 4x4) is
+    the safe, non-overfit default. A bone that LATER gains bound geometry re-exports on the stated
+    tier, where the engine+eyes gate would surface a wrong fixup. Single source of truth: callers
+    must use this, never hand-roll the matrix."""
+    m = [0.0] * 16
+    m[0] = m[5] = m[10] = 1.0   # M00, M11, M22
+    return m
+
+
 @dataclass
 class Hierarchy:
     name: str

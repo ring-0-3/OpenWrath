@@ -3085,6 +3085,122 @@ def cmd_trace(args) -> int:
     return 0
 
 
+def cmd_footprint(args) -> int:
+    """Element footprint — every place a CONCEPT touches across the SDK source tree: which element
+    TYPES carry the keyword, in how many files, and (the key signal) how they CO-OCCUR in the same
+    file, so a required-companion module is visible instead of hidden. The tool that would have
+    surfaced the laser triad (ActivateLaserNugget + LaserDraw + LaserState) at a glance — see
+    docs/findings/0050. Scans the authoring source you edit; it does not decompile a stream."""
+    import subprocess, json as _json
+    from collections import defaultdict
+    cfg = read_config()
+    (sdk,) = _need(cfg, "sdk")
+    kw = args.keyword
+    kwl = kw.lower()
+    # Pre-filter to files that mention the keyword at all (fast; then parse only those in Python).
+    r = subprocess.run(["grep", "-rilF", "--include=*.xml", kw, sdk],
+                       capture_output=True, text=True)
+    files = [f for f in r.stdout.splitlines() if f]
+    if not files:
+        if args.json:
+            print(_json.dumps({"keyword": kw, "sdk": sdk, "tags": [], "attrs": [], "files": 0}))
+            return 0
+        sys.exit(f"no SDK source under {sdk} mentions '{kw}'.")
+    tag_re = re.compile(r"<([A-Za-z_][\w.]*)")
+    attr_re = re.compile(r"([A-Za-z_][\w.]*)\s*=")
+    tag_files: dict = defaultdict(set)    # element tag whose NAME contains kw -> set(file)
+    tag_count: dict = defaultdict(int)
+    attr_files: dict = defaultdict(set)   # attribute name containing kw -> set(file)
+    file_tags: dict = defaultdict(set)    # file -> set(matched tags), for co-occurrence
+    for fp in files:
+        text = Path(fp).read_text(encoding="utf-8", errors="replace")
+        for m in tag_re.finditer(text):
+            t = m.group(1)
+            if kwl in t.lower():
+                tag_files[t].add(fp); tag_count[t] += 1; file_tags[fp].add(t)
+        for m in attr_re.finditer(text):
+            a = m.group(1)
+            if kwl in a.lower():
+                attr_files[a].add(fp)
+
+    def _short(fps, n=6):
+        names = sorted({Path(f).name for f in fps})
+        head = ", ".join(names[:n])
+        return head + (f"  (+{len(names)-n} more)" if len(names) > n else "")
+
+    tags_sorted = sorted(tag_files, key=lambda t: (-len(tag_files[t]), t))
+    # Co-occurrence among element tags: of the files that have tag A, how many also have tag B.
+    cooc: dict = {}
+    for a in tags_sorted:
+        fa = tag_files[a]
+        partners = []
+        for b in tags_sorted:
+            if b == a:
+                continue
+            shared = len(fa & tag_files[b])
+            if shared:
+                partners.append((b, shared, len(fa)))
+        partners.sort(key=lambda p: -p[1])
+        cooc[a] = partners
+
+    if args.json:
+        print(_json.dumps({
+            "keyword": kw, "sdk": sdk, "files_scanned": len(files),
+            "tags": [{"tag": t, "count": tag_count[t], "files": sorted(Path(f).name for f in tag_files[t])}
+                     for t in tags_sorted],
+            "attrs": [{"attr": a, "files": sorted(Path(f).name for f in attr_files[a])}
+                      for a in sorted(attr_files, key=lambda a: (-len(attr_files[a]), a))],
+            "cooccurrence": {a: [{"with": b, "shared_files": s, "of": n} for (b, s, n) in cooc[a]]
+                             for a in tags_sorted},
+        }, indent=2))
+        return 0
+
+    print(f"footprint '{kw}' — element surface across the SDK authoring source")
+    print(f"  ({sdk}; {len(files)} file(s) mention it)\n")
+    if tags_sorted:
+        print(f"ELEMENT TYPES whose name contains '{kw}' ({len(tags_sorted)}):")
+        w = max(len(t) for t in tags_sorted)
+        for t in tags_sorted:
+            print(f"  {t:<{w}}  {tag_count[t]:>5}×  in {len(tag_files[t]):>3} file(s)   {_short(tag_files[t])}")
+        print()
+    if attr_files:
+        attrs_sorted = sorted(attr_files, key=lambda a: (-len(attr_files[a]), a))
+        print(f"ATTRIBUTES whose name contains '{kw}' ({len(attrs_sorted)}):")
+        wa = max(len(a) for a in attrs_sorted)
+        for a in attrs_sorted:
+            print(f"  {a:<{wa}}  in {len(attr_files[a]):>3} file(s)   {_short(attr_files[a])}")
+        print()
+    # The payload: which element types travel together → likely required companions.
+    multi = [t for t in tags_sorted if len(tag_files[t]) >= 2 and cooc[t]]
+    if multi:
+        print("CO-OCCURRENCE (same file → likely required companions):")
+        for t in multi:
+            parts = ", ".join(f"{b} ({s}/{n})" for (b, s, n) in cooc[t][:4])
+            print(f"  a file with {t} also has: {parts}")
+        print()
+    if args.check:
+        unit = args.check
+        # Accept either a direct file path (a mod-in-progress source) or a unit name to find in the SDK.
+        if Path(unit).is_file():
+            ufiles = [unit]
+        else:
+            rr = subprocess.run(["grep", "-rlF", f'id="{unit}"', sdk, "--include=*.xml"],
+                                capture_output=True, text=True)
+            ufiles = [f for f in rr.stdout.splitlines() if f and "/maps/" not in f.lower()]
+        if not ufiles:
+            print(f"--check: no SDK source declares id=\"{unit}\" (and it is not a file path).")
+        else:
+            utext = Path(ufiles[0]).read_text(encoding="utf-8", errors="replace")
+            has = {t for t in tags_sorted if re.search(r"<%s\b" % re.escape(t), utext)}
+            lacks = [t for t in tags_sorted if t not in has]
+            print(f"--check {unit}  ({Path(ufiles[0]).name}):")
+            print(f"  HAS : {', '.join(sorted(has)) or '(none)'}")
+            print(f"  NOT IN THIS FILE : {', '.join(lacks) or '(none)'}")
+            print("  (cross-file legs — e.g. a weapon's ActivateLaserNugget lives in the Weapon file — "
+                  "won't show here; compare against the CO-OCCURRENCE list above.)")
+    return 0
+
+
 def _default_stringhashes(cfg: dict) -> str | None:
     """StringHashes.xml to feed the decompiler/harness: the configured one if present, else the
     XDG default that `gen-stringhashes` writes if it exists, else None (omit). No personal path."""
@@ -5767,6 +5883,14 @@ def main() -> int:
     tr.add_argument("asset", help="instance name, e.g. NODAvatar")
     tr.add_argument("--depth", type=int, default=3, help="how deep to walk (default 3)")
     tr.set_defaults(func=cmd_trace)
+    fp = sub.add_parser("footprint", parents=[common],
+                        help="map every element TYPE a keyword touches across the SDK source + how they co-occur "
+                             "(surfaces required-companion modules like the laser triad — finding 0050)")
+    fp.add_argument("keyword", help="concept to map, e.g. laser, turret, upgrade, stealth")
+    fp.add_argument("--check", metavar="UNIT",
+                    help="also report which of those element types a UNIT's own source file has vs lacks")
+    fp.add_argument("--json", action="store_true", help="emit a stable JSON report")
+    fp.set_defaults(func=cmd_footprint)
     sc = _disc("schema", "show a stream's per-type schema hashes + where they DRIFT from our compiler")
     sc.add_argument("--drift-only", dest="drift_only", action="store_true",
                     help="show only types whose hash differs from our compiler (the insert-unsafe ones)")

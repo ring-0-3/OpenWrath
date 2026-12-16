@@ -535,7 +535,9 @@ def readback_hierarchy(arm_data, cap: wx.AssetCapture) -> list:
             name = stash[stamp].name if b.name == expected.get(stamp) else b.name
             fixup = stash[stamp].fixup
         else:
-            name, fixup = b.name, None   # a bone the user ADDED
+            # a bone the user ADDED: it has no stashed fixup, but the schema requires a FixupMatrix
+            # on every pivot, so give it the identity default (shared authority — never hand-rolled).
+            name, fixup = b.name, wx.identity_fixup()
         out.append(wx.Pivot(name=name, parent=pidx,
                             translation=(t.x, t.y, t.z),
                             rotation=(q.x, q.y, q.z, q.w),
