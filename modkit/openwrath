@@ -3217,21 +3217,14 @@ def _resolve_unit_draws(idx: dict, utext: str) -> dict:
 
 def _footprint_resolve_models(args):
     """Shared draw→skeleton resolution for footprint --models. Returns (unit_file, graph) or (None, message)."""
-    import subprocess
     cfg = read_config()
     (sdk,) = _need(cfg, "sdk")
     unit = args.check
     if not unit:
         return None, "--models needs --check UNIT (the unit whose draws to resolve)"
-    if Path(unit).is_file():
-        ufile = unit
-    else:
-        rr = subprocess.run(["grep", "-rlF", f'id="{unit}"', sdk, "--include=*.xml"],
-                            capture_output=True, text=True)
-        cands = [f for f in rr.stdout.splitlines() if f and "/maps/" not in f.lower()]
-        if not cands:
-            return None, f'no SDK source declares id="{unit}" (and it is not a file path)'
-        ufile = cands[0]
+    ufile = _find_unit_source(sdk, unit)
+    if ufile is None:
+        return None, f'no SDK source declares id="{unit}" (and it is not a file path)'
     utext = Path(ufile).read_text(encoding="utf-8", errors="replace")
     idx = load_stream_index(cfg, args.target, args.stream)
     return ufile, _resolve_unit_draws(idx, utext)
@@ -3393,6 +3386,382 @@ def cmd_footprint(args) -> int:
             print(f"\n--models: {graph}")
         else:
             _print_draw_models(graph, ufile)
+    return 0
+
+
+def _localname(el) -> str:
+    """Local (namespace-stripped) tag name of an ElementTree element. ONE spelling of the idiom the
+    modkit already uses inline (cf. declared_overrides) so it can't drift (invariant 3)."""
+    return el.tag.split("}")[-1]
+
+
+# KindOf categories that are NEUTRAL-owned by default and so are the classic radius-damage collateral
+# (the EMP that ate tiberium — finding 0052). A HINT list for ONE caution, never an engine rule: the
+# audit echoes the source's own Include/Exclude verbatim and only raises a flag.
+_NEUTRAL_COLLATERAL = ("TIBERIUM", "TIBERIUM_FIELD", "CRYSTALS")
+_FILTER_TAGS = ("SpecialObjectFilter", "ObjectFilter", "Filter")
+
+
+def _weapons_and_special_fires(roots):
+    """From already-parsed roots: (weapons_by_id, special_fires). `weapons_by_id` maps a WeaponTemplate id
+    to its element; `special_fires` maps a weapon id to the WeaponFireSpecialAbilityUpdate id that fires it
+    as a special ability. Pure — takes parsed roots, so it is fully unit-testable without a stream."""
+    weapons, special = {}, {}
+    for root in roots:
+        if root is None:
+            continue
+        for el in root.iter():
+            t = _localname(el)
+            if t == "WeaponTemplate":
+                wid = el.get("id")
+                if wid:
+                    weapons[wid] = el
+            elif t == "WeaponFireSpecialAbilityUpdate":
+                sw = el.get("SpecialWeapon")
+                if sw:
+                    special.setdefault(sw, el.get("id") or "(unnamed updater)")
+    vlog(f"  weapon-audit: {len(weapons)} WeaponTemplate(s), {len(special)} special-fired")
+    return weapons, special
+
+
+def _audit_special_fx(weapons, special):
+    """#3 — a weapon fired via WeaponFireSpecialAbilityUpdate IGNORES PreAttackFX; its FX must be FireFX
+    (the rage-generator miss, finding 0052). One finding per special-fired weapon. Pure."""
+    out = []
+    for wid, updater in sorted(special.items()):
+        w = weapons.get(wid)
+        if w is None:
+            out.append({"weapon": wid, "level": "info", "updater": updater,
+                        "msg": "fired as a special ability but not declared in the scanned sources — "
+                               "point the audit at its file too to check its FX."})
+            continue
+        pre, fire = w.get("PreAttackFX"), w.get("FireFX")
+        if pre and not fire:
+            out.append({"weapon": wid, "level": "warn", "updater": updater,
+                        "msg": f'sets PreAttackFX="{pre}" and no FireFX. Special-ability fire IGNORES '
+                               f'PreAttackFX — the FX will not play. Move it to FireFX.'})
+        elif pre and fire:
+            out.append({"weapon": wid, "level": "note", "updater": updater,
+                        "msg": f'has both PreAttackFX="{pre}" and FireFX="{fire}"; only FireFX plays on '
+                               f'special-ability fire.'})
+        else:
+            out.append({"weapon": wid, "level": "ok", "updater": updater,
+                        "msg": f'FireFX={fire or "(none set)"}; PreAttackFX not relied on.'})
+    return out
+
+
+def _nugget_filters(nug):
+    """Include/Exclude KindOf sets a nugget carries, and the KindOf kinds any 0%-scalar details spare.
+    Reads the source's own filter elements verbatim (no engine semantics). Pure."""
+    inc, exc, zeroed = set(), set(), set()
+    for sub in nug.iter():
+        st = _localname(sub)
+        if st in _FILTER_TAGS:
+            inc.update((sub.get("Include") or "").split())
+            exc.update((sub.get("Exclude") or "").split())
+        elif st == "DamageScalarDetails" and (sub.get("Scalar") or "").strip().rstrip("%") in ("0", "0.0"):
+            for g in sub.iter():
+                if _localname(g) in _FILTER_TAGS:
+                    zeroed.update((g.get("Include") or "").split())
+    return inc, exc, zeroed
+
+
+def _audit_radius_hits(weapons):
+    """#4 — summarize who each weapon's radius nuggets reach: RadiusDamageAffects (affiliation scope) + each
+    nugget's Radius/DamageType and its Include/Exclude, plus ONE caution when neutral tiberium/civilians are
+    in scope and nothing excludes or 0%-scales them (the collateral that ate tiberium, finding 0052). Echoes
+    the source verbatim; the lone semantic claim — an affiliation scope not naming NEUTRALS spares neutral
+    objects — was verified in-game this session. Pure."""
+    out = []
+    for wid, w in sorted(weapons.items()):
+        rda = w.get("RadiusDamageAffects")
+        nuggets, protected = [], set()
+        for el in w.iter():
+            if not _localname(el).endswith("Nugget"):
+                continue
+            inc, exc, zeroed = _nugget_filters(el)
+            nuggets.append({"type": _localname(el), "radius": el.get("Radius"), "damage": el.get("Damage"),
+                            "damage_type": el.get("DamageType"), "delay": el.get("DelayTimeSeconds"),
+                            "include": sorted(inc), "exclude": sorted(exc), "zeroed_for": sorted(zeroed)})
+            if el.get("Radius"):
+                protected.update(exc)
+                protected.update(zeroed)
+        scope_spares_neutral = bool(rda) and "NEUTRALS" not in [s.upper() for s in rda.split()]
+        unprotected = [k for k in _NEUTRAL_COLLATERAL if k not in protected]
+        caution = None
+        if any(n["radius"] for n in nuggets) and not scope_spares_neutral and unprotected:
+            caution = (f'radius nuggets with RadiusDamageAffects="{rda or "(unset → engine default)"}" and no '
+                       f'Exclude / 0%-scalar for {", ".join(unprotected)}: neutral tiberium/civilians in range '
+                       f'may be destroyed. Fix: RadiusDamageAffects="ENEMIES" (verified in-game, finding 0052), '
+                       f'or Exclude those kinds.')
+        out.append({"weapon": wid, "radius_damage_affects": rda, "nuggets": nuggets, "caution": caution})
+    return out
+
+
+def _collect_source_roots(paths):
+    """Parse every *.xml under the given file/dir paths to (path, root) via the shared _parse_xml (invariant
+    3: one parser, one failure mode), skipping unreadable/unparseable ones. Returns [(Path, root)]."""
+    files = []
+    for p in paths:
+        pp = Path(p)
+        if pp.is_dir():
+            files.extend(sorted(pp.rglob("*.xml")))
+        elif pp.is_file():
+            files.append(pp)
+        else:
+            sys.exit(f"error: not a file or directory: {p}")
+    seen, roots = set(), []
+    for f in files:
+        rf = f.resolve()
+        if rf in seen:
+            continue
+        seen.add(rf)
+        root = _parse_xml(f, strict=False)
+        if root is not None:
+            roots.append((f, root))
+    return roots
+
+
+def cmd_weapon_audit(args) -> int:
+    """Source-only weapon audit — two in-game-verified gotchas that NOTHING errors on, from finding 0052:
+      (#3) a weapon fired via WeaponFireSpecialAbilityUpdate uses PreAttackFX (silently IGNORED — use FireFX);
+      (#4) a radius weapon whose affiliation scope / filters leave neutral tiberium in range (collateral).
+    Reads ONLY the XML sources you point it at (files or dirs) — no stream, no decompile. Cross-file wiring
+    (a unit's WeaponFireSpecialAbilityUpdate naming a weapon in another file) resolves when both are in the
+    scanned set, so point it at your mod's src dir. Parsing + both audits reuse the shared _parse_xml and are
+    pure functions (unit-tested on synthetic fixtures)."""
+    import json as _json
+    pr = _collect_source_roots(args.paths)
+    roots = [r for _f, r in pr]
+    weapons, special = _weapons_and_special_fires(roots)
+    fx = _audit_special_fx(weapons, special)
+    hits = _audit_radius_hits(weapons)
+    if args.json:
+        print(_json.dumps({"files": [str(f) for f, _ in pr], "special_fx": fx, "radius_hits": hits}, indent=2))
+        return 0
+    print(f"weapon-audit — {len(weapons)} WeaponTemplate(s) across {len(pr)} file(s)\n")
+    print("SPECIAL-ABILITY FX (WeaponFireSpecialAbilityUpdate ignores PreAttackFX; use FireFX):")
+    if not fx:
+        print("  (no WeaponFireSpecialAbilityUpdate found in the scanned sources)")
+    mark = {"warn": "⚠ ", "note": "· ", "info": "? ", "ok": "✓ "}
+    for f in fx:
+        print(f"  {mark.get(f['level'],'  ')}{f['weapon']}  (fired by {f['updater']}): {f['msg']}")
+    print("\nRADIUS REACH (who each weapon's radius nuggets touch):")
+    if not weapons:
+        print("  (no WeaponTemplate found in the scanned sources)")
+    for h in hits:
+        rn = [n for n in h["nuggets"] if n["radius"]]
+        if not rn:
+            continue
+        print(f"  {h['weapon']}  RadiusDamageAffects={h['radius_damage_affects'] or '(unset)'}")
+        for n in rn:
+            bits = [f"r={n['radius']}"]
+            if n["damage_type"]:
+                bits.append(n["damage_type"])
+            if n["delay"]:
+                bits.append(f"delay {n['delay']}")
+            if n["include"]:
+                bits.append("Include=" + "/".join(n["include"]))
+            if n["exclude"]:
+                bits.append("Exclude=" + "/".join(n["exclude"]))
+            if n["zeroed_for"]:
+                bits.append("0%→" + "/".join(n["zeroed_for"]))
+            print(f"      {n['type']}: {', '.join(bits)}")
+        if h["caution"]:
+            print(f"    ⚠ {h['caution']}")
+    return 0
+
+
+def _find_unit_source(sdk, unit):
+    """A unit's authoring source: `unit` itself if it is a file path, else the (non-map) SDK file that
+    declares id="unit". Returns a path string or None. ONE spelling for footprint + frames (invariant 3)."""
+    import subprocess
+    if Path(unit).is_file():
+        return unit
+    rr = subprocess.run(["grep", "-rlF", f'id="{unit}"', sdk, "--include=*.xml"],
+                        capture_output=True, text=True)
+    cands = [f for f in rr.stdout.splitlines() if f and "/maps/" not in f.lower()]
+    return cands[0] if cands else None
+
+
+def _w3x():
+    """The shared art-asset parser (blender/openwrath_import/w3x_xml) — pure stdlib, Blender-free. Reused so
+    the modkit never grows a SECOND pivot/container parser that could drift from it (invariant 3)."""
+    import sys as _sys
+    p = str(openwrath_dir() / "blender" / "openwrath_import")
+    if p not in _sys.path:
+        _sys.path.insert(0, p)
+    import w3x_xml as wx
+    return wx
+
+
+def _inspect_to_xml(target, stream, inst, typ):
+    """Decompile ONE asset to its XML text by reusing cmd_inspect IN-PROCESS (the one verified
+    extract→decompress→decompile path, invariant 3) with its stdout captured. None on failure."""
+    import io, contextlib, argparse
+    ns = argparse.Namespace(asset=inst, type=typ, target=target, stream=stream, source=False, no_cache=False)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_inspect(ns)
+    except SystemExit as e:
+        vlog(f"  frames: decompile {typ}:{inst} failed: {e}")
+        return None
+    out = buf.getvalue()
+    return out if (rc == 0 and out.strip()) else None
+
+
+def _parse_asset_via_wx(target, stream, full_name, kind):
+    """Decompile `Type:Instance` and parse it with the shared w3x_xml (which parses a PATH, so the XML is
+    written to a temp file). kind in {'hierarchy','container'}. None on any failure (logged)."""
+    import tempfile, os as _os
+    if not full_name or ":" not in full_name:
+        return None
+    typ, inst = full_name.split(":", 1)
+    xml = _inspect_to_xml(target, stream, inst, typ)
+    if xml is None:
+        return None
+    wx = _w3x()
+    fd, path = tempfile.mkstemp(suffix=".xml", prefix="ow-frames-")
+    try:
+        with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(xml)
+        if kind == "hierarchy":
+            return wx.parse_hierarchy(path)
+        if kind == "container":
+            return wx.parse_container(path)
+    except Exception as e:                       # a parse failure must not crash the diagnostic
+        vlog(f"  frames: parse {kind} {full_name} failed: {e}")
+        return None
+    finally:
+        _os.unlink(path)
+    return None
+
+
+def _fixup_diag(pivot):
+    """The (M00, M11, M22) diagonal of a pivot's FixupMatrix, (1,1,1) when absent. The stored values,
+    verbatim — no interpretation."""
+    return (pivot.fixup[0], pivot.fixup[5], pivot.fixup[10]) if pivot.fixup else (1.0, 1.0, 1.0)
+
+
+def _frame_anchors(graph, hierarchy, containers):
+    """Pure: which pivot each draw rides, and whether draws DECOUPLE (ride different pivots). Rules, from
+    finding 0052 — no transform math, only name/index lookups:
+      * a draw with AttachToBoneInAnotherModule rides that named bone in the primary skeleton (animated);
+      * a draw WITHOUT attach whose own container references the SAME skeleton as the main draw rides its
+        mesh SubObject's BoneIndex pivot (so a skin placed at BoneIndex 0 = the static root);
+      * any other no-attach draw (its own/other skeleton) rides the drawable ROOT (static) — pivot 0.
+    `containers` maps a draw <Model> name -> wx.Container (only needed for same-skeleton no-attach draws)."""
+    pivots = hierarchy.pivots if hierarchy else []
+    by_name = {p.name.lower(): i for i, p in enumerate(pivots)}
+    primary = graph.get("primary_hierarchy")
+
+    def pname(i):
+        return pivots[i].name if (i is not None and 0 <= i < len(pivots)) else None
+
+    rows = []
+    for d in graph["draws"]:
+        anchors = []
+        if d["attach"]:
+            for b in d["attach"]:
+                idx = by_name.get(b.lower())
+                anchors.append({"index": idx, "pivot": pname(idx), "via": f'attach "{b}"'})
+        elif d["bone_hierarchy"] and d["bone_hierarchy"] == primary:
+            for mn in d["models"]:
+                c = containers.get(mn)
+                if c is None:
+                    continue
+                for so in c.sub_objects:
+                    if so.render_kind == "Mesh":
+                        anchors.append({"index": so.bone_index, "pivot": pname(so.bone_index),
+                                        "via": f'{so.sub_object_id} @BoneIndex {so.bone_index}'})
+        if not anchors:                          # no attach, own/other skeleton -> drawable root (static)
+            anchors.append({"index": 0, "pivot": pname(0), "via": "drawable root (no attach)"})
+        seen, deduped = set(), []                # one model can repeat across ModelConditionStates
+        for a in anchors:
+            key = (a["index"], a["via"])
+            if key not in seen:
+                seen.add(key)
+                deduped.append(a)
+        rows.append({"tag": d["tag"], "id": d["id"], "anchors": deduped})
+    distinct = sorted({a["index"] for r in rows for a in r["anchors"] if a["index"] is not None})
+    return {"rows": rows, "distinct_anchor_pivots": distinct, "decoupled": len(distinct) > 1}
+
+
+def _nonunit_fixups(hierarchy):
+    """Pivots whose FixupMatrix diagonal is not (1,1,1): a scale applied to skin bound to that pivot (and,
+    as the 1.25 on BONE_NUVERT01 showed in-game, inherited by a model attached there). Stored values, echoed."""
+    out = []
+    for i, p in enumerate(hierarchy.pivots):
+        diag = _fixup_diag(p)
+        if any(abs(x - 1.0) > 1e-6 for x in diag):
+            out.append({"index": i, "pivot": p.name, "fixup_diag": diag})
+    return out
+
+
+def cmd_frames(args) -> int:
+    """Render-FRAME tracer (finding 0052): shows which pivot each of a unit's draws rides, so a mesh and an
+    FX/other draw that follow DIFFERENT pivots — the contrail-vs-mesh TILT that cost a whole session — are
+    visible BEFORE a ~2-min build + in-game launch. Also prints every non-unit FixupMatrix diagonal (the 1.25
+    on BONE_NUVERT01 that caused the trail overshoot). Reads STRUCTURAL facts from the compiled stream via the
+    shared decompile + the shared w3x_xml parser (invariant 3); it computes NO world positions — the verified
+    transform math lives in the Blender import path and is not re-derived here."""
+    import json as _json
+    cfg = read_config()
+    (sdk,) = _need(cfg, "sdk")
+    ufile = _find_unit_source(sdk, args.unit)
+    if ufile is None:
+        sys.exit(f'error: no SDK source declares id="{args.unit}" (and it is not a file path).')
+    utext = Path(ufile).read_text(encoding="utf-8", errors="replace")
+    idx = load_stream_index(cfg, args.target, args.stream)
+    graph = _resolve_unit_draws(idx, utext)
+    prim = graph["primary_hierarchy"]
+    if not prim:
+        sys.exit("error: could not resolve the unit's primary skeleton from the stream "
+                 "(try --stream static_common or a --target).")
+    hierarchy = _parse_asset_via_wx(args.target, args.stream, prim, "hierarchy")
+    if hierarchy is None:
+        sys.exit(f"error: could not decompile/parse {prim} from stream '{args.stream}'.")
+    containers = {}
+    for d in graph["draws"]:
+        if d["attach"] or d["bone_hierarchy"] != prim:
+            continue
+        for mn in d["models"]:
+            if mn not in containers:
+                cnames = _resolve_model_assets(idx, mn)["container"]
+                containers[mn] = _parse_asset_via_wx(args.target, args.stream, cnames[0], "container") if cnames else None
+    anchors = _frame_anchors(graph, hierarchy, containers)
+    fixups = _nonunit_fixups(hierarchy)
+    if args.json:
+        print(_json.dumps({"unit_file": Path(ufile).name, "primary_hierarchy": prim,
+                           "pivots": len(hierarchy.pivots), "nonunit_fixups": fixups, **anchors},
+                          indent=2, default=lambda o: list(o) if isinstance(o, tuple) else o))
+        return 0
+    print(f"render-frame trace — {Path(ufile).name}")
+    print(f"  primary skeleton: {prim}  ({len(hierarchy.pivots)} pivots)\n")
+    print("DRAW ANCHORS (which pivot each draw rides):")
+    for r in anchors["rows"]:
+        label = r["tag"] + (f" id={r['id']}" if r["id"] else "")
+        for a in r["anchors"]:
+            piv = a["pivot"] or f"<unresolved {a['index']}>"
+            note = (" [ROOT — static model frame]" if a["index"] == 0
+                    else " [non-root — moves with animation/bank]" if a["index"] is not None else "")
+            print(f"  {label}: {a['via']}  →  pivot {a['index']} {piv}{note}")
+    if anchors["decoupled"]:
+        names = ", ".join(f"{i}:{hierarchy.pivots[i].name}" for i in anchors["distinct_anchor_pivots"]
+                          if 0 <= i < len(hierarchy.pivots))
+        print(f"\n  ⚠ DECOUPLED — draws ride DIFFERENT pivots ({names}). A draw on a non-root pivot follows that\n"
+              f"    bone's animation/bank while a draw on ROOT (pivot 0) stays in the static model frame, so they\n"
+              f"    drift apart (the contrail-vs-mesh tilt, finding 0052). To couple them, anchor both to the SAME\n"
+              f"    pivot: drop/add AttachToBoneInAnotherModule, or match the mesh's SubObject BoneIndex.")
+    else:
+        print("\n  ✓ all draw anchors ride the same pivot — coupled.")
+    if fixups:
+        print("\nNON-UNIT FixupMatrix diagonals (scale geometry in that pivot's frame — the trail overshoot):")
+        for f in fixups:
+            print(f"  pivot {f['index']:>3} {f['pivot']:<16} fixup-diag {tuple(round(x, 4) for x in f['fixup_diag'])}")
+    print("\n  (structural facts from the compiled stream via the shared decompile + w3x_xml; NO world\n"
+          "   positions are computed here — that transform math lives in the verified Blender import path.)")
     return 0
 
 
@@ -6078,6 +6447,11 @@ def main() -> int:
     tr.add_argument("asset", help="instance name, e.g. NODAvatar")
     tr.add_argument("--depth", type=int, default=3, help="how deep to walk (default 3)")
     tr.set_defaults(func=cmd_trace)
+    frm = _disc("frames", "render-frame tracer: which pivot each of a unit's draws rides, flagging a mesh and "
+                          "an FX draw that ride different pivots (the contrail-vs-mesh tilt) + non-unit fixup scales")
+    frm.add_argument("unit", help="unit id (e.g. NODVertigo) or a path to its source file")
+    frm.add_argument("--json", action="store_true", help="emit a stable JSON report")
+    frm.set_defaults(func=cmd_frames)
     fp = sub.add_parser("footprint", parents=[common],
                         help="map every element TYPE a keyword touches across the SDK source + how they co-occur "
                              "(surfaces required-companion modules like the laser triad — finding 0050)")
@@ -6093,6 +6467,14 @@ def main() -> int:
     fp.add_argument("--stream", default="static_mod", help="stream to resolve models against (default: static_mod)")
     fp.add_argument("--json", action="store_true", help="emit a stable JSON report")
     fp.set_defaults(func=cmd_footprint)
+    wa = sub.add_parser("weapon-audit", parents=[common],
+                        help="source-only lint for two silent weapon gotchas (finding 0052): a special-ability "
+                             "weapon using PreAttackFX (ignored — use FireFX), and radius damage that leaves "
+                             "neutral tiberium in range")
+    wa.add_argument("paths", nargs="+", help="XML file(s) or dir(s) to scan (e.g. your mod's src dir); "
+                    "cross-file special-ability wiring resolves when both files are in the set")
+    wa.add_argument("--json", action="store_true", help="emit a stable JSON report")
+    wa.set_defaults(func=cmd_weapon_audit)
     sc = _disc("schema", "show a stream's per-type schema hashes + where they DRIFT from our compiler")
     sc.add_argument("--drift-only", dest="drift_only", action="store_true",
                     help="show only types whose hash differs from our compiler (the insert-unsafe ones)")

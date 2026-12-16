@@ -2772,6 +2772,117 @@ def test_footprint_resolve_draws_flags_cross_skeleton():
     assert by_id["ModuleTag_FX"]["cross_skeleton"] is True   # the trap: bones in a different skeleton
 
 
+def _roots(*fragments):
+    """Parse synthetic AssetDeclaration fragments to ElementTree roots (what the audit functions consume).
+    Tests the pure audit LOGIC; the real CLI reaches these via the shared ow._parse_xml."""
+    import xml.etree.ElementTree as ET
+    ns = 'xmlns="uri:ea.com:eala:asset"'
+    return [ET.fromstring(f"<AssetDeclaration {ns}>{frag}</AssetDeclaration>") for frag in fragments]
+
+
+def test_weapon_audit_special_fx_flags_preattackfx():
+    """#3 (finding 0052): a weapon fired by WeaponFireSpecialAbilityUpdate that relies on PreAttackFX is
+    WARNed (that path ignores it); FireFX is OK; both is a NOTE; an undeclared weapon is INFO. Cross-file:
+    the updater and the weapon can be in different roots."""
+    roots = _roots(
+        '<GameObject id="U"><Behaviors>'
+        '<WeaponFireSpecialAbilityUpdate id="Upd_Bad" SpecialWeapon="WBad"/>'
+        '<WeaponFireSpecialAbilityUpdate id="Upd_Good" SpecialWeapon="WGood"/>'
+        '<WeaponFireSpecialAbilityUpdate id="Upd_Both" SpecialWeapon="WBoth"/>'
+        '<WeaponFireSpecialAbilityUpdate id="Upd_Miss" SpecialWeapon="WAbsent"/>'
+        '</Behaviors></GameObject>',
+        '<WeaponTemplate id="WBad" PreAttackFX="FX_X"/>'
+        '<WeaponTemplate id="WGood" FireFX="FX_Y"/>'
+        '<WeaponTemplate id="WBoth" PreAttackFX="FX_X" FireFX="FX_Y"/>',
+    )
+    weapons, special = ow._weapons_and_special_fires(roots)
+    assert set(special) == {"WBad", "WGood", "WBoth", "WAbsent"}
+    lvl = {f["weapon"]: f["level"] for f in ow._audit_special_fx(weapons, special)}
+    assert lvl == {"WBad": "warn", "WGood": "ok", "WBoth": "note", "WAbsent": "info"}
+
+
+def test_weapon_audit_radius_hits_flags_neutral_collateral():
+    """#4 (finding 0052): a radius weapon whose affiliation scope includes NEUTRALS (or is unset) and whose
+    nuggets neither Exclude nor 0%-scale the neutral kinds is cautioned; ENEMIES scope, an Exclude, or a
+    0%-scalar each clear it. Non-radius weapons are never cautioned."""
+    def caution_of(frag):
+        weapons, _ = ow._weapons_and_special_fires(_roots(frag))
+        return ow._audit_radius_hits(weapons)[0]["caution"]
+
+    assert caution_of('<WeaponTemplate id="W"><Nuggets>'
+                      '<DamageNugget Damage="5" Radius="100" DamageType="EXPLOSION"/>'
+                      '</Nuggets></WeaponTemplate>') is not None           # unset scope -> caution
+    assert caution_of('<WeaponTemplate id="W" RadiusDamageAffects="ENEMIES"><Nuggets>'
+                      '<DamageNugget Damage="5" Radius="100"/></Nuggets></WeaponTemplate>') is None  # ENEMIES
+    assert caution_of('<WeaponTemplate id="W" RadiusDamageAffects="ALLIES ENEMIES NEUTRALS"><Nuggets>'
+                      '<DamageNugget Damage="5" Radius="100">'
+                      '<SpecialObjectFilter Exclude="TIBERIUM TIBERIUM_FIELD CRYSTALS"/>'
+                      '</DamageNugget></Nuggets></WeaponTemplate>') is None  # excluded
+    assert caution_of('<WeaponTemplate id="W"><Nuggets>'
+                      '<DamageNugget Damage="5" Radius="100">'
+                      '<DamageScalarDetails Scalar="0%">'
+                      '<Filter Include="TIBERIUM TIBERIUM_FIELD CRYSTALS"/>'
+                      '</DamageScalarDetails></DamageNugget></Nuggets></WeaponTemplate>') is None  # 0%-scaled
+    assert caution_of('<WeaponTemplate id="W"><Nuggets>'
+                      '<DamageNugget Damage="5" DamageType="BULLET"/>'
+                      '</Nuggets></WeaponTemplate>') is None               # no Radius -> not a radius weapon
+
+
+def _wx():
+    """The shared art-asset parser module (the same one the CLI's frames tracer imports). Imported by name
+    so Python registers it in sys.modules — @dataclass needs that (3.14) — exactly as the CLI's _w3x does."""
+    import importlib
+    p = str(OPENWRATH.parent.parent / "blender" / "openwrath_import")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    return importlib.import_module("w3x_xml")
+
+
+def test_frames_fixup_diag_reads_stored_scale():
+    """_fixup_diag echoes (M00,M11,M22) from a pivot's FixupMatrix verbatim; (1,1,1) when absent."""
+    wx = _wx()
+    scaled = wx.Pivot(name="B1", parent=0, rotation=(0, 0, 0, 1), translation=(0, 0, 0),
+                      fixup=[1.25, 0, 0, 0, 0, 1.25, 0, 0, 0, 0, 1.25, 0, 0, 0, 0, 0])
+    plain = wx.Pivot(name="ROOT", parent=-1, rotation=(0, 0, 0, 1), translation=(0, 0, 0), fixup=None)
+    assert ow._fixup_diag(scaled) == (1.25, 1.25, 1.25)
+    assert ow._fixup_diag(plain) == (1.0, 1.0, 1.0)
+    h = wx.Hierarchy(name="H", pivots=[plain, scaled])
+    nu = ow._nonunit_fixups(h)
+    assert [(f["index"], f["pivot"]) for f in nu] == [(1, "B1")]   # only the scaled pivot is reported
+
+
+def test_frames_anchors_flag_decoupled_and_coupled():
+    """_frame_anchors (finding 0052): a draw that attaches to a non-root bone while the mesh draw rides
+    ROOT is DECOUPLED; drop the attach and both ride root -> coupled. A no-attach draw on its OWN skeleton
+    falls back to the drawable root (pivot 0), never mis-compared against the primary skeleton."""
+    wx = _wx()
+    pivots = [wx.Pivot("ROOT", -1, (0, 0, 0), (0, 0, 0, 1)),
+              wx.Pivot("BONE01", 0, (0, 0, 4.0), (0, 0, 0, 1))]
+    hier = wx.Hierarchy(name="SKL", pivots=pivots)
+    container = wx.Container(name="MAIN", hierarchy="SKL",
+                             sub_objects=[wx.SubObject(bone_index=0, sub_object_id="SKIN",
+                                                       render_kind="Mesh", render_name="MAIN")])
+    # the main mesh draw (same skeleton) + an FX draw attaching to BONE01 (note the attr's different case)
+    base_graph = {"primary_hierarchy": "SKL", "draws": [
+        {"tag": "ScriptedModelDraw", "id": "Main", "attach": [], "models": ["MAIN"], "bone_hierarchy": "SKL"},
+        {"tag": "ScriptedModelDraw", "id": "FX", "attach": ["Bone01"], "models": ["FXB"],
+         "bone_hierarchy": "FXBONES"},
+    ]}
+    dec = ow._frame_anchors(base_graph, hier, {"MAIN": container})
+    assert dec["decoupled"] is True and dec["distinct_anchor_pivots"] == [0, 1]
+    fx_row = next(r for r in dec["rows"] if r["id"] == "FX")
+    assert fx_row["anchors"][0]["index"] == 1 and fx_row["anchors"][0]["pivot"] == "BONE01"
+
+    # drop the attach (re-anchored): the FX draw now rides the drawable root like the mesh -> coupled
+    fixed_graph = {"primary_hierarchy": "SKL", "draws": [
+        base_graph["draws"][0],
+        {"tag": "ScriptedModelDraw", "id": "FX", "attach": [], "models": ["FXB"], "bone_hierarchy": "FXBONES"},
+    ]}
+    cpl = ow._frame_anchors(fixed_graph, hier, {"MAIN": container})
+    assert cpl["decoupled"] is False and cpl["distinct_anchor_pivots"] == [0]
+    assert next(r for r in cpl["rows"] if r["id"] == "FX")["anchors"][0]["via"] == "drawable root (no attach)"
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

@@ -672,6 +672,24 @@ anyone can *check*, not merely trust.
     hierarchy name differs, e.g. `NUVert_SKN`→`NUVERT_SKL`) and **flags any draw whose bones resolve against a
     different skeleton than the main draw** — the exact miss behind the contrail retune. CI-safe unit tests cover
     the parser, the concept-map and the cross-skeleton flag (synthetic fixtures, no EA content).
+  - ✅ **Three retarget-workflow diagnostics — catch silent authoring traps BEFORE a ~2-min build (DONE this
+    session).** All reuse existing authorities (the shared `_parse_xml`; the Blender addon's `w3x_xml` parser,
+    imported not re-derived; `cmd_inspect`'s decompile path) and are pure-function-cored + CI-unit-tested on
+    synthetic fixtures. (a) `openwrath weapon-audit <paths>` — a source-only lint for two in-game-verified
+    gotchas nothing errors on (finding 0052): a weapon fired by `WeaponFireSpecialAbilityUpdate` that relies on
+    `PreAttackFX` (that path **ignores** it — use `FireFX`), and radius damage whose affiliation scope / filters
+    leave neutral tiberium in range (the collateral that ate tiberium). (b) `openwrath frames <unit>` — a
+    **render-frame tracer**: shows which pivot each draw rides and flags a mesh + an FX draw riding *different*
+    pivots (the contrail-vs-mesh tilt), plus every non-unit `FixupMatrix` diagonal (the 1.25 on `BONE_NUVERT01`
+    that caused the trail overshoot). It echoes STRUCTURAL stream facts only — it computes **no** world positions
+    (the verified transform math lives in the Blender path; not re-derived). Verified both ways on `NODVertigo`:
+    base → ⚠ decoupled, re-anchored source → ✓ coupled.
+  - 📋 **`build-local` speed (profiled this session: ~116s = splice 62s + complete-stream assemble 24s + compile
+    20s).** The splice runs `splice_asset.py` once per override, each rewriting the whole ~400 MB stream (N full
+    copies); the complete-stream assemble is identical every build (pure function of the read-only base bigs); the
+    compile is 23 separate `dotnet` BAB startups. Planned: cache the complete stream (safe — no format-lib change);
+    a single batched splice pass behind a *batched==chained byte-identical* gate (touches the verified overlay
+    path, shared with `bake`); one BAB invocation over all sources.
   - 📋 **Targeted draw-bone override (don't rewrite the whole draw).** Simultaneous per-slot bones required overriding
     the `ScriptedModelDraw` — either copy ~190 lines or risk a minimal replacement. A helper that patches **only** the
     `WeaponFireFXBone`/`WeaponLaunchBone` mappings of a slot (leaving the rest of the draw intact) would be safer.
