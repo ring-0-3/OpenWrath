@@ -3094,5 +3094,500 @@ def test_clone_model_flags_incomplete_graph():
     assert "NUATKBIKE_SKN.NEWSKIN" in cm.dangling_internal_refs(cloned)
 
 
+# ==========================================================================================
+# hardpoint placement (lib/hardpoint.py) — CI-safe, synthetic only.
+#
+# The RULE under test (finding 0055/0036): a new fire/launch pivot at a mesh feature is a CHILD
+# of the feature vertex's position-reference bone, with a LOCAL translation EQUAL to the vertex's
+# RAW stored coordinate — never world-minus-bone-offset. The fixture gives the reference bone a
+# NONZERO translation so the correct answer (raw coord) differs sharply from the 0055 BUG answer
+# (coord - bone.translation); the anti-overfit test asserts the tool returns the former.
+# ==========================================================================================
+
+def _hardpoint():
+    import importlib
+    p = str(OPENWRATH.parent / "lib")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    return importlib.import_module("hardpoint")
+
+
+_HP_NS = 'xmlns="uri:ea.com:eala:asset"'
+
+
+def _mk_hp_src(tmp, rigid=False):
+    """Write a synthetic mod src/ (container + hierarchy + one mesh) to ``tmp`` and return the Path.
+
+    Hierarchy: ROOT(0) -> BODY(1, T=(10,20,30)) -> LEG(2, T=(5,0,0)). The mesh's three vertices are
+    bound (channel-0) to BODY, BODY, LEG respectively — so a nose point resolves to BODY and a foot
+    point to LEG. ``rigid=True`` instead writes a mesh with NO BoneInfluences hung off SubObject
+    BoneIndex=2 (LEG), exercising the rigid fallback."""
+    d = Path(tmp)
+    (d / f"W3DHierarchy.NUTEST_SKL.xml").write_text(
+        f'<AssetDeclaration {_HP_NS}>\n  <W3DHierarchy id="NUTEST_SKL">\n'
+        '    <Pivot Name="ROOT" Parent="-1"><Translation X="0" Y="0" Z="0" /><Rotation X="0" Y="0" Z="0" W="1" /></Pivot>\n'
+        '    <Pivot Name="BODY" Parent="0"><Translation X="10" Y="20" Z="30" /><Rotation X="0" Y="0" Z="0" W="1" /></Pivot>\n'
+        '    <Pivot Name="LEG" Parent="1"><Translation X="5" Y="0" Z="0" /><Rotation X="0" Y="0" Z="0" W="1" /></Pivot>\n'
+        '  </W3DHierarchy>\n</AssetDeclaration>\n', encoding="utf-8")
+    bone_idx = "2" if rigid else "0"
+    (d / f"W3DContainer.NUTEST_SKN.xml").write_text(
+        f'<AssetDeclaration {_HP_NS}>\n  <W3DContainer id="NUTEST_SKN" Hierarchy="NUTEST_SKL">\n'
+        f'    <SubObject BoneIndex="{bone_idx}" SubObjectID="BODY">\n'
+        '      <RenderObject><Mesh>NUTEST_SKN.BODY</Mesh></RenderObject>\n'
+        '    </SubObject>\n  </W3DContainer>\n</AssetDeclaration>\n', encoding="utf-8")
+    verts = ('    <Vertices>\n'
+             '      <V X="100" Y="0" Z="0" />\n'      # v0 nose (ref BODY)
+             '      <V X="0" Y="0" Z="50" />\n'       # v1 top  (ref BODY)
+             '      <V X="3" Y="0" Z="0" />\n'        # v2 foot (ref LEG)
+             '    </Vertices>\n')
+    infl = ('') if rigid else (
+             '    <BoneInfluences>\n'
+             '      <I Bone="1" Weight="1" />\n'
+             '      <I Bone="1" Weight="1" />\n'
+             '      <I Bone="2" Weight="1" />\n'
+             '    </BoneInfluences>\n')
+    (d / f"W3DMesh.NUTEST_SKN.BODY.xml").write_text(
+        f'<AssetDeclaration {_HP_NS}>\n  <W3DMesh id="NUTEST_SKN.BODY">\n{verts}{infl}'
+        '  </W3DMesh>\n</AssetDeclaration>\n', encoding="utf-8")
+    return d
+
+
+def test_hardpoint_local_translation_is_raw_vertex_coord_not_world_minus_offset():
+    """THE anti-overfit test (finding 0055's bug): the computed LOCAL translation must equal the
+    snapped vertex's RAW coordinate, NOT coord - reference-bone.translation. BODY sits at (10,20,30),
+    so the buggy answer for the nose vertex (100,0,0) would be (90,-20,-30); the correct one is
+    (100,0,0)."""
+    hp = _hardpoint()
+    with tempfile.TemporaryDirectory() as tmp:
+        m = hp.load_model(_mk_hp_src(tmp))
+        p = hp.resolve(m, (99.0, 1.0, 0.0), "FX_NOSE")
+        assert p.parent_name == "BODY" and p.parent_index == 1, (p.parent_name, p.parent_index)
+        assert p.local_translation == (100.0, 0.0, 0.0), p.local_translation
+        # the 0055 bug would have produced this — assert we did NOT:
+        body_t = m.hierarchy.pivots[1].translation
+        buggy = tuple(p.vertex_coord[i] - body_t[i] for i in range(3))
+        assert p.local_translation != buggy, "regressed to world-minus-offset (finding 0055 bug)"
+
+
+def test_hardpoint_resolves_each_feature_to_its_own_reference_bone():
+    """A feature on the LEG must parent to LEG (not blindly to the hull bone) — the tool reads the
+    per-vertex channel-0 influence, so a leg-mounted weapon rides the leg."""
+    hp = _hardpoint()
+    with tempfile.TemporaryDirectory() as tmp:
+        m = hp.load_model(_mk_hp_src(tmp))
+        foot = hp.resolve(m, (3.0, 0.0, 0.0), "FX_FOOT")
+        assert foot.parent_name == "LEG" and foot.parent_index == 2, (foot.parent_name, foot.parent_index)
+        assert foot.local_translation == (3.0, 0.0, 0.0)
+        assert foot.ref_via == "channel-0 bone influence"
+
+
+def test_hardpoint_rigid_mesh_uses_subobject_bone_index():
+    """A mesh with NO BoneInfluences is rigid: its reference frame is the W3DContainer SubObject's
+    BoneIndex (here LEG=2), not an influence."""
+    hp = _hardpoint()
+    with tempfile.TemporaryDirectory() as tmp:
+        m = hp.load_model(_mk_hp_src(tmp, rigid=True))
+        p = hp.resolve(m, (100.0, 0.0, 0.0), "FX_X")
+        assert p.parent_index == 2 and p.parent_name == "LEG"
+        assert p.ref_via == "rigid SubObject BoneIndex"
+        assert p.local_translation == (100.0, 0.0, 0.0)
+
+
+def test_hardpoint_insert_is_append_only_and_refuses_duplicate_name():
+    """insert_pivot appends the new pivot as the LAST one (existing indices untouched) and the result
+    re-parses with the shared reader; a second insert of the same NAME is refused."""
+    hp = _hardpoint()
+    wx = _wx()
+    with tempfile.TemporaryDirectory() as tmp:
+        m = hp.load_model(_mk_hp_src(tmp))
+        p = hp.resolve(m, (0.0, 0.0, 50.0), "FX_TOP")
+        assert hp.new_pivot_index(m) == 3
+        text = m.hierarchy_path.read_text()
+        new_text = hp.insert_pivot(text, p)
+        m.hierarchy_path.write_text(new_text)
+        h2 = wx.parse_hierarchy(str(m.hierarchy_path))
+        assert len(h2.pivots) == 4
+        assert h2.pivots[0].name == "ROOT" and h2.pivots[1].name == "BODY"   # untouched order
+        assert h2.pivots[-1].name == "FX_TOP" and h2.pivots[-1].parent == 1
+        assert h2.pivots[-1].translation == (0.0, 0.0, 50.0)
+        try:
+            hp.insert_pivot(new_text, p)
+            assert False, "expected refusal of duplicate pivot name"
+        except ValueError as e:
+            assert "already exists" in str(e)
+
+
+def test_hardpoint_list_flags_unbound_attach_bones():
+    """list_hardpoints marks a pivot no mesh rides as a free attach/FX bone. In the fixture ROOT(0)
+    carries no geometry; BODY(1) and LEG(2) do."""
+    hp = _hardpoint()
+    with tempfile.TemporaryDirectory() as tmp:
+        m = hp.load_model(_mk_hp_src(tmp))
+        rows = {r.name: r for r in hp.list_hardpoints(m)}
+        assert rows["BODY"].geometry_bound and rows["LEG"].geometry_bound
+        assert not rows["ROOT"].geometry_bound
+
+
+def test_hardpoint_snap_distance_reported():
+    """The snap distance is the true Euclidean gap to the nearest vertex (so a caller can flag a
+    point that missed the feature)."""
+    hp = _hardpoint()
+    with tempfile.TemporaryDirectory() as tmp:
+        m = hp.load_model(_mk_hp_src(tmp))
+        p = hp.resolve(m, (100.0, 0.0, 3.0), "FX")   # 3 away from v0 (100,0,0) in Z
+        assert abs(p.snap_distance - 3.0) < 1e-6, p.snap_distance
+
+
+# ==========================================================================================
+# condition catalog (cmd_conditions) — CI-safe, synthetic schema + SDK.
+# ==========================================================================================
+
+_XSD_NS = 'xmlns:xs="http://www.w3.org/2001/XMLSchema"'
+
+
+def _mk_condition_xsd(tmp):
+    """A synthetic ModelState.xsd with a ModelConditionFlagType enum (plus a DECOY simpleType whose
+    values must NOT leak in). Order + a duplicate exercise the parser's order-preserving de-dup."""
+    p = Path(tmp) / "ModelState.xsd"
+    p.write_text(
+        f'<xs:schema {_XSD_NS}>\n'
+        '  <xs:simpleType name="ModelConditionFlagType"><xs:restriction base="xs:string">\n'
+        '    <xs:enumeration value="MOVING" />\n'
+        '    <xs:enumeration value="ATTACKING" />\n'
+        '    <xs:enumeration value="USING_WEAPON_A" />\n'
+        '    <xs:enumeration value="USING_WEAPON_D" />\n'
+        '    <xs:enumeration value="MOVING" />\n'                 # duplicate -> collapsed
+        '  </xs:restriction></xs:simpleType>\n'
+        '  <xs:simpleType name="DecoyType"><xs:restriction base="xs:string">\n'
+        '    <xs:enumeration value="NOT_A_CONDITION" />\n'
+        '  </xs:restriction></xs:simpleType>\n'
+        '</xs:schema>\n', encoding="utf-8")
+    return p
+
+
+def test_conditions_flags_come_from_the_schema_enum_in_order_without_decoys():
+    """_model_condition_flags reads ONLY ModelConditionFlagType, in schema order, de-duplicated — it
+    does not leak values from a sibling simpleType, and does not guess from usage."""
+    with tempfile.TemporaryDirectory() as tmp:
+        flags = ow._model_condition_flags(_mk_condition_xsd(tmp))
+    assert flags == ["MOVING", "ATTACKING", "USING_WEAPON_A", "USING_WEAPON_D"], flags
+    assert "NOT_A_CONDITION" not in flags
+
+
+def test_conditions_usage_counts_whole_word_occurrences_and_reports_zero_for_unused():
+    """_condition_usage counts whole-word hits in SDK *.xml. The schema-valid-but-unused flag
+    (USING_WEAPON_D) reports 0 — the exact signal that would have informed the Strider flame gating."""
+    with tempfile.TemporaryDirectory() as tmp:
+        sdk = Path(tmp) / "sdk"; sdk.mkdir()
+        (sdk / "Unit.xml").write_text(
+            '<AnimationState ConditionsYes="MOVING USING_WEAPON_A">\n'
+            '<ModelConditionState ConditionsYes="ATTACKING" />\n'
+            '<X note="USING_WEAPON_ANOTHER" />\n', encoding="utf-8")   # must NOT match USING_WEAPON_A
+        flags = ["MOVING", "ATTACKING", "USING_WEAPON_A", "USING_WEAPON_D"]
+        counts = ow._condition_usage(str(sdk), flags)
+    assert counts.get("MOVING", 0) == 1
+    assert counts.get("ATTACKING", 0) == 1
+    assert counts.get("USING_WEAPON_A", 0) == 1   # word boundary: USING_WEAPON_ANOTHER excluded
+    assert counts.get("USING_WEAPON_D", 0) == 0
+
+
+# ==========================================================================================
+# fx-map capability explainer (_fx_map) — CI-safe, synthetic unit source.
+# ==========================================================================================
+
+def _mk_fx_unit(tmp):
+    """A synthetic unit mirroring the flame-tank shape: an always-on pilot particle under a plain
+    ModelConditionState, and a firing-gated burst in a SEPARATE draw module that attaches to the
+    first module's bone (the exact structure the Strider session had to discover by hand)."""
+    p = Path(tmp) / "TestUnit.xml"
+    p.write_text(
+        '<AssetDeclaration xmlns="uri:ea.com:eala:asset">\n'
+        ' <GameObjectType id="TestUnit">\n'
+        '  <Draws>\n'
+        '   <ScriptedModelDraw id="ModuleTag_Draw">\n'
+        '     <ModelConditionState>\n'
+        '       <Model Name="TESTMODEL" />\n'
+        '       <ParticleSysBone BoneName="FXFireL" FXParticleSystemTemplate="PilotFire" FollowBone="true" />\n'
+        '     </ModelConditionState>\n'
+        '   </ScriptedModelDraw>\n'
+        '   <ScriptedModelDraw id="ModuleTag_DrawFX" AttachToBoneInAnotherModule="FXFIREL">\n'
+        '     <ModelConditionState><Model Name="FXInvisBone" /></ModelConditionState>\n'
+        '     <AnimationState ConditionsYes="USING_WEAPON_A">\n'
+        '       <ParticleSysBone BoneName="INVISBONE01" FXParticleSystemTemplate="AttackFire" FollowBone="true" />\n'
+        '     </AnimationState>\n'
+        '   </ScriptedModelDraw>\n'
+        '  </Draws>\n'
+        ' </GameObjectType>\n'
+        '</AssetDeclaration>\n', encoding="utf-8")
+    return p
+
+
+def test_fx_map_groups_particles_by_draw_module_with_bone_and_gating_condition():
+    """_fx_map attributes each ParticleSysBone to its draw module (model + attach), the bone it rides,
+    the template it plays, and the condition that gates it — the whole 'where does the flame come from'
+    recipe in one structure."""
+    with tempfile.TemporaryDirectory() as tmp:
+        draws, other, includes = ow._fx_map(str(_mk_fx_unit(tmp)))
+    assert len(draws) == 2, [d["id"] for d in draws]
+    d0, d1 = draws
+    assert d0["id"] == "ModuleTag_Draw" and d0["model"] == "TESTMODEL" and d0["attach"] is None
+    assert d0["psbs"] == [{"bone": "FXFireL", "template": "PilotFire", "follow": True, "gate": "DEFAULT"}]
+    assert d1["id"] == "ModuleTag_DrawFX" and d1["model"] == "FXInvisBone" and d1["attach"] == "FXFIREL"
+    assert d1["psbs"] == [{"bone": "INVISBONE01", "template": "AttackFire",
+                           "follow": True, "gate": "USING_WEAPON_A"}]
+
+
+def test_fx_map_capability_filter_is_in_the_command_not_the_core():
+    """The core returns everything; the CLI filters. Verify the core is unfiltered so a caller can
+    slice by template OR bone."""
+    with tempfile.TemporaryDirectory() as tmp:
+        draws, _, _ = ow._fx_map(str(_mk_fx_unit(tmp)))
+    templates = {p["template"] for d in draws for p in d["psbs"]}
+    assert templates == {"PilotFire", "AttackFire"}
+
+
+# ==========================================================================================
+# loadout lint (_loadout_lint) — CI-safe, synthetic ET roots (pure function).
+# ==========================================================================================
+
+def _et(xml):
+    import xml.etree.ElementTree as ET
+    return ET.fromstring(xml)
+
+
+def test_loadout_lint_flags_missing_laserstate_the_silent_no_beam_trap():
+    """A weapon activates LaserId=1 but no LaserState declares it → warn (damage fires, beam doesn't).
+    This is the headline silent failure (laser triad, finding 0050)."""
+    w = _et('<WeaponTemplate id="W"><ActivateLaserNugget LaserId="1" /></WeaponTemplate>')
+    u = _et('<GameObjectType id="U"><Draws><LaserDraw id="d" /></Draws></GameObjectType>')
+    codes = {f["code"] for f in ow._loadout_lint([("Weapon.xml", w), ("Unit.xml", u)])}
+    assert "laser-no-state" in codes
+    assert "laser-no-draw" not in codes          # a LaserDraw IS present
+
+
+def test_loadout_lint_complete_triad_is_clean():
+    """ActivateLaserNugget + matching LaserState + a LaserDraw → no laser findings."""
+    w = _et('<WeaponTemplate id="W"><ActivateLaserNugget LaserId="1" /></WeaponTemplate>')
+    u = _et('<GameObjectType id="U"><LaserState LaserId="1" /><LaserDraw id="d" /></GameObjectType>')
+    fs = ow._loadout_lint([("W.xml", w), ("U.xml", u)])
+    assert not [f for f in fs if f["code"].startswith("laser")]
+
+
+def test_loadout_lint_flags_weapon_bone_missing_from_skeleton():
+    """A WeaponFireFXBone naming a bone absent from the hierarchy → warn (fires from origin); a real
+    pivot is fine."""
+    h = _et('<W3DHierarchy id="H"><Pivot Name="ROOT" Parent="-1" /><Pivot Name="DUMMY01" Parent="0" /></W3DHierarchy>')
+    u = _et('<GameObjectType id="U"><WeaponFireFXBone BoneName="FX_GHOST" />'
+            '<WeaponLaunchBone BoneName="DUMMY01" /></GameObjectType>')
+    ghost = [f for f in ow._loadout_lint([("H.xml", h), ("U.xml", u)]) if f["code"] == "bone-not-in-skeleton"]
+    assert len(ghost) == 1 and "FX_GHOST" in ghost[0]["msg"]
+
+
+def test_loadout_lint_bone_check_is_skipped_without_a_hierarchy_in_scope():
+    """Honest coverage: with no hierarchy among the inputs the tool can't decide whether a bone is
+    real, so it emits NO bone finding rather than a false positive."""
+    u = _et('<GameObjectType id="U"><WeaponFireFXBone BoneName="FX_GHOST" /></GameObjectType>')
+    assert not [f for f in ow._loadout_lint([("U.xml", u)]) if f["code"] == "bone-not-in-skeleton"]
+
+
+def test_loadout_lint_notes_min_range_and_auto_acquire_off():
+    w = _et('<WeaponTemplate id="Arty" MinimumAttackRange="250.0" />')
+    u = _et('<GameObjectType id="U"><AIUpdate id="ai" AutoAcquireEnemiesWhenIdle="NO" /></GameObjectType>')
+    codes = {f["code"] for f in ow._loadout_lint([("W.xml", w), ("U.xml", u)])}
+    assert "min-attack-range" in codes and "auto-acquire-off" in codes
+
+
+# --------------------------------------------------------------------------- #
+# unit new — the from-scratch GameObject scaffolder (findings 0052/0054/0055).
+# Pure core (lib/unit_scaffold) only, exercised with synthetic fixtures.
+# --------------------------------------------------------------------------- #
+
+def _scaffold():
+    import importlib
+    p = str(OPENWRATH.parent / "lib")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    return importlib.import_module("unit_scaffold")
+
+
+def _donor_block(draw_tag="ScriptedModelDraw"):
+    """A synthetic donor GameObject block in the shipped SHAPE that bit the first cut: the element tag
+    name sits ALONE on its opening line with attributes wrapped onto the lines below, and a <Body> is
+    nested inside <Behaviors> (so a direct-child query for Body must NOT return it). Tab-indented, the
+    GameObject at one tab — exactly what _find_toplevel_block hands the pure functions."""
+    return (
+        '\t<GameObject\n'
+        '\t\tid="NODDonor"\n'
+        '\t\tinheritFrom="BaseVehicle"\n'
+        '\t\tSide="NOD">\n'
+        '\t\t<ArmorSet\n'
+        '\t\t\tArmor="NODDonorArmor"\n'
+        '\t\t\tDamageFX="VehicleDamageFX" />\n'
+        '\t\t<LocomotorSet Locomotor="NODDonorLocomotor" Condition="NORMAL" Speed="40.0" />\n'
+        '\t\t<Draws>\n'
+        f'\t\t\t<{draw_tag} id="ModuleTag_Draw">\n'
+        '\t\t\t\t<ModelConditionState ParseCondStateType="PARSE_DEFAULT">\n'
+        '\t\t\t\t\t<Model Name="NUDONOR_SKN" />\n'
+        '\t\t\t\t</ModelConditionState>\n'
+        '\t\t\t\t<AnimationState ParseCondStateType="PARSE_DEFAULT">\n'
+        '\t\t\t\t\t<Animation AnimationName="NUDONOR_IDLA" AnimationMode="LOOP" />\n'
+        '\t\t\t\t</AnimationState>\n'
+        '\t\t\t\t<AnimationState ParseCondStateType="PARSE_NORMAL" ConditionsYes="MOVING">\n'
+        '\t\t\t\t\t<Animation AnimationName="NUDONOR_WLKA" AnimationMode="LOOP" />\n'
+        f'\t\t\t\t</AnimationState>\n'
+        f'\t\t\t</{draw_tag}>\n'
+        '\t\t</Draws>\n'
+        '\t\t<Behaviors>\n'
+        '\t\t\t<Body>\n'
+        '\t\t\t\t<ActiveBody id="b" MaxHealth="100" />\n'
+        '\t\t\t</Body>\n'
+        '\t\t</Behaviors>\n'
+        '\t\t<Geometry IsSmall="false">\n'
+        '\t\t\t<Shape Type="BOX" MajorRadius="10" MinorRadius="10" Height="10"></Shape>\n'
+        '\t\t</Geometry>\n'
+        '\t</GameObject>'
+    )
+
+
+def test_scaffold_find_child_handles_tag_name_alone_on_its_line():
+    """The bug the first cut hit on real SDK data: ArmorSet's opening line is just `<ArmorSet` with the
+    attributes wrapped below, so the open-tag match must allow end-of-line after the tag name."""
+    us = _scaffold()
+    block = _donor_block()
+    armor = us.find_child(block, "ArmorSet")
+    assert armor is not None and 'Armor="NODDonorArmor"' in armor
+    loco = us.find_child(block, "LocomotorSet")                 # inline/self-closing on one line
+    assert loco is not None and 'Locomotor="NODDonorLocomotor"' in loco
+
+
+def test_scaffold_find_child_is_direct_child_only():
+    """A <Body> nested inside <Behaviors> is NOT a direct child of the GameObject, so a top-level Body
+    query returns None (prevents pulling a deeply-nested element as if it were chassis)."""
+    us = _scaffold()
+    block = _donor_block()
+    assert us.find_child(block, "Body") is None
+    assert us.find_child(block, "Geometry") is not None         # Geometry IS a direct child
+
+
+def test_scaffold_find_draw_module_by_suffix():
+    """The draw module is found by its `*Draw` suffix, so a wheeled TruckDraw and a ScriptedModelDraw
+    are both located (the AttackBike-vs-MCV difference that the chassis-borrow must respect)."""
+    us = _scaffold()
+    for tag in ("ScriptedModelDraw", "TruckDraw", "W3DModelDraw"):
+        draws = us.find_child(_donor_block(tag), "Draws")
+        got = us.find_draw_module(draws)
+        assert got is not None and got[0] == tag
+
+
+def test_scaffold_swap_stem_hits_model_name_not_animationname():
+    """THE semantic rule: the art stem is swapped inside a <Model Name="..."> ref (the model WAS
+    cloned), but NEVER inside AnimationName (model clone does not clone anims — the shipped names must
+    survive to drive the new skeleton, as the proven Strider reused NBMCV_*). `AnimationName` ends in
+    `Name` yet must not match."""
+    us = _scaffold()
+    draws = us.find_child(_donor_block(), "Draws")
+    swapped = us.swap_model_stem(draws, "NUDONOR", "NUNEW")
+    assert '<Model Name="NUNEW_SKN"' in swapped
+    assert 'AnimationName="NUDONOR_IDLA"' in swapped            # shipped anim name preserved
+    assert 'AnimationName="NUDONOR_WLKA"' in swapped
+    assert "NUNEW_IDLA" not in swapped
+
+
+def test_scaffold_swap_stem_whole_token_only():
+    """The stem swap matches a leading whole-token stem (like clone_model.build_id_map), not a
+    substring of a longer id."""
+    us = _scaffold()
+    assert us.swap_model_stem('<Model Name="NUDONOR_SKN" />', "NUDONOR", "NUNEW") == '<Model Name="NUNEW_SKN" />'
+    # a longer token that merely starts with the stem letters is left alone
+    assert us.swap_model_stem('<Model Name="NUDONORX_SKN" />', "NUDONOR", "NUNEW") == '<Model Name="NUDONORX_SKN" />'
+
+
+def test_scaffold_extract_and_insert_cmds():
+    """The menu-join core (0052): reproduce every shipped <Cmd>, splice the new one after an anchor or
+    at the end, and refuse the two silent-drop traps (duplicate, unknown anchor)."""
+    us = _scaffold()
+    cs = ('<LogicCommandSet id="M"><Cmd>Command_A</Cmd><Cmd>Command_B</Cmd>'
+          '<Cmd>Command_RepairVehicle</Cmd></LogicCommandSet>')
+    cmds = us.extract_cmds(cs)
+    assert cmds == ["Command_A", "Command_B", "Command_RepairVehicle"]
+    assert us.insert_cmd(cmds, "Command_New", after="Command_A") == \
+        ["Command_A", "Command_New", "Command_B", "Command_RepairVehicle"]
+    assert us.insert_cmd(cmds, "Command_New")[-1] == "Command_New"        # appended
+    try:
+        us.insert_cmd(cmds, "Command_A")                                  # duplicate
+        assert False, "expected duplicate to raise"
+    except ValueError:
+        pass
+    try:
+        us.insert_cmd(cmds, "Command_New", after="Command_Nope")          # unknown anchor
+        assert False, "expected unknown anchor to raise"
+    except ValueError:
+        pass
+
+
+def test_scaffold_gameobject_source_is_wellformed_and_wires_the_essentials():
+    """The emitted GameObject parses, inheritFrom the base, renders the NEW model, and labels its
+    DisplayName — the 0054 reference + the string-key wiring, by construction."""
+    us = _scaffold()
+    spec = us.UnitSpec(unit_id="NODProwler", model="NUPROWLER_SKN", menu="NODDropZoneCommandSet",
+                       display_name="Prowler")
+    xml = us.gameobject_source(spec)
+    root = _et(xml)                                  # well-formed or this raises
+    assert 'inheritFrom="BaseVehicle"' in xml
+    assert '<Model Name="NUPROWLER_SKN"' in xml
+    assert 'CommandSet="NODDropZoneCommandSet"' in xml
+    assert ">Name:NODProwler</DisplayName>" in xml
+    assert "WeaponSlotHardpoint" not in xml          # weaponless by design (weapons via `hardpoint`)
+
+
+def test_scaffold_gameobject_source_borrows_chassis_blocks_verbatim():
+    """Chassis blocks passed in (as the CLI pulls them from --like) appear in the output, re-indented
+    and well-formed."""
+    us = _scaffold()
+    spec = us.UnitSpec(unit_id="U", model="NUNEW_SKN", menu="M",
+                       armor_set='\t\t<ArmorSet Armor="NODDonorArmor" DamageFX="VehicleDamageFX" />',
+                       locomotor_set='\t\t<LocomotorSet Locomotor="NODDonorLocomotor" Condition="NORMAL" Speed="40.0" />')
+    xml = us.gameobject_source(spec)
+    _et(xml)
+    assert 'Armor="NODDonorArmor"' in xml and 'Locomotor="NODDonorLocomotor"' in xml
+    assert "TODO" not in xml                          # placeholders replaced by the borrowed blocks
+
+
+def test_scaffold_build_source_reproduces_all_shipped_plus_new():
+    """The build file carries the UNIT_BUILD command and a menu override with EVERY shipped entry plus
+    the new button (a dropped <Cmd> crashes at match start — 0052)."""
+    us = _scaffold()
+    spec = us.UnitSpec(unit_id="NODProwler", model="NUPROWLER_SKN", menu="NODDropZoneCommandSet")
+    shipped = ["Command_ConstructNODAttackBike", "Command_RepairVehicle"]
+    cmds = us.insert_cmd(shipped, us.command_id("NODProwler"), after="Command_ConstructNODAttackBike")
+    xml = us.build_commands_source(spec, cmds)
+    _et(xml)
+    assert 'Type="UNIT_BUILD"' in xml and "<Object>NODProwler</Object>" in xml
+    assert 'id="Command_ConstructNODProwler"' in xml
+    got = us.extract_cmds(xml)
+    assert got == ["Command_ConstructNODAttackBike", "Command_ConstructNODProwler", "Command_RepairVehicle"]
+
+
+def test_scaffold_string_labels_default_to_the_id_and_display_name():
+    us = _scaffold()
+    labels = us.string_labels(us.UnitSpec(unit_id="NODProwler", model="m", menu="M",
+                                          display_name="Prowler"))
+    assert labels == {"Name:NODProwler": "Prowler", "Desc:NODProwler": "Prowler",
+                      "Type:NODProwler": "Prowler"}
+
+
+def test_write_mod_spec_preserves_strings_table_roundtrip():
+    """The latent bug the scaffolder would hit: _write_mod_spec must emit [strings] so a rewrite does
+    not silently drop a unit's custom name/tooltip. Round-trips through _read_mod_spec."""
+    with tempfile.TemporaryDirectory() as td:
+        proj = Path(td)
+        (proj / "src").mkdir()
+        ow._write_mod_spec(proj, {"name": "m", "stream": "static_mod", "sources": ["src/a.xml"],
+                                  "strings": {"Name:NODProwler": 'The "Prowler"'}})
+        back = ow._read_mod_spec(proj)
+        assert back["strings"]["Name:NODProwler"] == 'The "Prowler"'   # quote survives escaping
+        assert back["sources"] == ["src/a.xml"]
+
+
 if __name__ == "__main__":
     sys.exit(_run_all())

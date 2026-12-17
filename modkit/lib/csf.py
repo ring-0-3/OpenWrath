@@ -45,17 +45,33 @@ def read_csf(path):
 
 def to_str_bytes(labels, edits):
     """Serialize labels to `.str` bytes, applying `edits` (dict, case-insensitive on the label key).
-    Returns (bytes, applied) where applied = [(label, old, new), ...]."""
-    up = {k.upper(): v for k, v in (edits or {}).items()}
+    Returns (bytes, applied) where applied = [(label, old, new), ...]. An edit key with NO matching base
+    label is APPENDED as a NEW label (old is None) — a from-scratch unit (e.g. a new GameObject's
+    `Name:/Desc:/Type:` keys) must be able to ship its own strings, not only rewrite EA's. The `.str` the
+    engine accepts is one plaintext block per label, so a new label is just one more block."""
+    edits = edits or {}
+    up = {k.upper(): v for k, v in edits.items()}
+    orig = {k.upper(): k for k in edits}                  # upper -> author's original-case key
     applied = []
     blocks = []
+    matched = set()
+
+    def block(name, value):
+        value = value.replace("\r", "").replace("\n", "|")   # in-string line breaks -> '|'
+        return f'{name}\r\n\t"{value}"\r\nEnd\r\n'
+
     for name, value in labels:
         new = up.get(name.upper())
         if new is not None:
             applied.append((name, value, new))
             value = new
-        value = value.replace("\r", "").replace("\n", "|")   # in-string line breaks -> '|'
-        blocks.append(f'{name}\r\n\t"{value}"\r\nEnd\r\n')
+            matched.add(name.upper())
+        blocks.append(block(name, value))
+    for ku, kv in up.items():                             # edit keys the base never had -> new labels
+        if ku in matched:
+            continue
+        applied.append((orig[ku], None, kv))
+        blocks.append(block(orig[ku], kv))
     return ("\r\n".join(blocks) + "\r\n").encode("latin1", "replace"), applied
 
 

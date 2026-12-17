@@ -1115,13 +1115,22 @@ def _read_mod_spec(proj: Path) -> dict:
 
 
 def _write_mod_spec(proj: Path, spec: dict) -> None:
-    """Write a project's mod.toml from a [mod] spec dict (name / target / stream / sources)."""
+    """Write a project's mod.toml from a [mod] spec dict (name / target / stream / sources), plus the
+    optional [strings] table (label = "text") when the spec carries one — so a rewrite (e.g. `mod add`
+    or `unit new` appending a source) preserves custom unit names/tooltips instead of dropping them."""
     lines = ["[mod]"]
     for key in ("name", "target", "stream"):
         if spec.get(key) is not None:
             lines.append(f'{key} = "{spec[key]}"')
     srcs = spec.get("sources", [])
     lines.append("sources = [" + ", ".join(f'"{s}"' for s in srcs) + "]")
+    strings = spec.get("strings") or {}
+    if strings:
+        esc = lambda s: str(s).replace("\\", "\\\\").replace('"', '\\"')
+        lines.append("")
+        lines.append("[strings]")
+        for label, text in strings.items():
+            lines.append(f'"{esc(label)}" = "{esc(text)}"')
     (proj / "mod.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1566,6 +1575,11 @@ def cmd_mod_bake(args) -> int:
                  + ", ".join(f"tid={t:08x}->th={h:08x}" for t, h in adopt_th.items()))
         cur = _apply_overrides(work, cur, stream, name, replace, insert, adopt_th)
         dlog(f"[debug] applied overrides -> stream dir: {cur}")
+
+        # finding 0054: bind any overlay-compiled reference the compiler left under a base/abstract type
+        # (a new unit's <Model> → render base 0xb22f87c9) to its now-present concrete target, else INVISIBLE.
+        # Scoped to refs pointing at this build's new inserts, so EA's shipped cross-stream refs are untouched.
+        _resolve_weak_render_refs(cur, stream, {i for (_t, i, _af, _mf) in insert})
 
         # 4. repack a new big, verify it is complete, back up the live one, install, re-verify, else roll back.
         newbig = work / "patched.big"
@@ -2212,23 +2226,71 @@ def _autoorder_forward_refs(cur: Path, stream: str) -> None:
     ordered AFTER the weapon in the compiled stream binds to null and the weapon silently won't launch/detonate.
     After the overrides are applied, detect every FATAL forward edge and reorder the stream so each target
     precedes its referrer (projectile mods then 'just work' without manual surgery), re-checksum, and GATE the
-    build on a clean result. No-op when there are none (the common case) — the stream is left untouched."""
+    build on a clean result. No-op when there are none (the common case) — the stream is left untouched.
+
+    ITERATES to a fixpoint: one pass can CREATE a new forward edge — e.g. a cross-faction weapon pulled ahead
+    of an early referrer (an Alien weapon referenced by the Nod Scorpion) lands before its OWN projectile/
+    warhead. Each --auto-fix pass recomputes fatal edges from the current order, so re-running converges (the
+    projectile/warhead reference graph is a shallow DAG; targets only ever move earlier)."""
     import subprocess
     pfx = str(cur / stream)
-    fix = subprocess.run(["python3", str(LIB / "reorder_stream.py"), pfx, pfx, "--auto-fix"],
-                         capture_output=True, text=True)
-    out = (fix.stdout + fix.stderr).strip()
-    if "no forward references to resolve" in out:
-        return                                  # nothing to do; assemble-time checksum still valid
-    print("  forward-ref auto-order (finding 0011):")
-    print("    " + out.replace("\n", "\n    "))
-    # reordering changed entry order -> the stream identity (checksum over the ordered tuples) must be recomputed.
-    subprocess.run(["python3", str(LIB / "retag_checksum.py"), pfx], capture_output=True, text=True)
+    MAX_PASSES = 12
+    announced = False
+    for _ in range(MAX_PASSES):
+        fix = subprocess.run(["python3", str(LIB / "reorder_stream.py"), pfx, pfx, "--auto-fix"],
+                             capture_output=True, text=True)
+        out = (fix.stdout + fix.stderr).strip()
+        if "no forward references to resolve" in out:
+            if not announced:
+                return                          # never anything to do; assemble-time checksum still valid
+            break                               # converged: a prior pass fixed edges, none remain
+        if not announced:
+            print("  forward-ref auto-order (finding 0011):")
+            announced = True
+        print("    " + out.replace("\n", "\n    "))
+        # reordering changed entry order -> the stream identity (checksum over the ordered tuples) must be recomputed.
+        subprocess.run(["python3", str(LIB / "retag_checksum.py"), pfx], capture_output=True, text=True)
     gate = subprocess.run(["python3", str(LIB / "check_forward_refs.py"), pfx + ".manifest"],
                           capture_output=True, text=True)
     if gate.returncode != 0:
-        sys.exit("error: forward-reference auto-order did not clear all FATAL edges:\n" + gate.stdout + gate.stderr)
+        sys.exit(f"error: forward-reference auto-order did not clear all FATAL edges after {MAX_PASSES} "
+                 "passes:\n" + gate.stdout + gate.stderr)
     print("    ✓ 0 fatal forward references remain")
+
+
+def _resolve_weak_render_refs(cur: Path, stream: str, inserted_iids: set) -> None:
+    """Finding 0054: OpenWrath compiles a mod source in OVERLAY mode, where a reference target that isn't in
+    the base manifests can't be bound to its CONCRETE type — the compiler stores it under a BASE/abstract type
+    (a new unit's <Model> → render base 0xb22f87c9 BaseRenderAssetType, not the W3DContainer type 0xf0f08712).
+    The engine resolves references by exact (TypeId, InstanceId), so a base-typed ref never matches its target's
+    concrete entry: the asset loads for logic but its referrer never finds it — the unit builds, moves and selects
+    yet renders INVISIBLE, with nothing logged. Once the complete stream is assembled the NEW target IS present,
+    so retype such a ref to the target's concrete type. This is exactly how every shipped/SDK-built object stores
+    the same reference (verified: NODMCV/NODAttackBike and every SecondIsomer unit → 0xf0f08712).
+
+    SCOPE — this ONLY ever retypes a reference whose target is one of THIS BUILD's newly-INSERTED assets
+    (`inserted_iids`). That is the whole bug and nothing more: a ref to a base asset was already resolvable at
+    compile time (concrete), so a type-mismatch there is a GENUINE cross-stream reference that must NOT be
+    touched — e.g. a shipped GameObject's build-animation ref (concrete W3DAnimation 0x2448ae30) whose instance
+    id coincidentally equals a same-stemmed in-stream W3DContainer's. Retyping those by iid-coincidence would
+    corrupt EA's shipped references (invariant: never edit BYO/EA data). check_forward_refs.weak_refs() finds the
+    candidates (type-mismatch + iid-unique); we keep only those pointing at a new insert. Rewrites a ref's 4-byte
+    TYPE field only, which is NOT part of the stream checksum — no re-tag needed."""
+    import struct as _struct
+    sys.path.insert(0, str(LIB))
+    import check_forward_refs as _cfr
+    man_path = cur / f"{stream}.manifest"
+    _d, ent, names, _ao = _cfr.load(str(man_path))
+    weak = [w for w in _cfr.weak_refs(str(man_path)) if ent[w[5]][1] in inserted_iids]
+    if not weak:
+        return
+    data = bytearray(man_path.read_bytes())
+    print("  weak-reference resolve (finding 0054): binding refs to this build's new render assets")
+    for (i, k, boff, old, concrete, j) in weak:
+        _struct.pack_into("<I", data, boff, concrete & 0xFFFFFFFF)
+        print(f"    {names[i]}  ref[{k}] 0x{old:08x} -> 0x{concrete & 0xFFFFFFFF:08x}  ({names[j]})")
+    man_path.write_bytes(data)
+    print(f"    ✓ {len(weak)} reference(s) to new assets now bind to concrete types")
 
 
 def _build_strings_big(spec, name, outdir, cfg, pack_big):
@@ -2429,6 +2491,12 @@ def cmd_mod_build_local(args) -> int:
         #     forward reference binds to null at load and the weapon silently won't launch). Re-checksums + gates.
         _autoorder_forward_refs(cur, stream)
 
+        # 4c. finding 0054: retype overlay-compiled references the compiler left under a base/abstract type
+        #     (a new unit's <Model> → render base 0xb22f87c9) to the concrete type of the now-present target,
+        #     so the engine's (TypeId, InstanceId) lookup binds — otherwise the asset loads but renders INVISIBLE.
+        #     Scoped to refs pointing at THIS build's new inserts, so EA's shipped cross-stream refs are untouched.
+        _resolve_weak_render_refs(cur, stream, {i for (_t, i, _af, _mf) in insert})
+
         # 5. pack the standalone LOCAL mod big with LOWERCASE archived names + `data\<family>.version`.
         #    IN-GAME FINDING (0016, control test 2026-11-24): a mod big that shadows the patch overlay with the
         #    patch's CAPITAL names (`data\Static_mod.*`, `data\Static.version`) CRASHED at launch; the same stream
@@ -2440,9 +2508,40 @@ def cmd_mod_build_local(args) -> int:
         outdir.mkdir(parents=True, exist_ok=True)
         bigpath = outdir / f"{name}.big"
         _sys.path.insert(0, str(Path(cfg["openwrath"]) / "pytools")); import pack_big
+
+        # 5a. finding 0017: a loadable mod that adds a NEW asset must also provide the low-LOD twin and the
+        #     worldbuilder companion. A new unit lives in the static_l (low-LOD) and worldbuilder families too;
+        #     if it is absent there the engine misses it at match start and CRASHES (the first new-GameObject
+        #     insert surfaced this — edits/weapons never needed the low-LOD family). Each companion is an
+        #     all-deferred shell (build_overlay NONE) that defers every entry to the live stream, carries its
+        #     own content-derived checksum, and the twin's hdr[3] = the high-LOD stream's. Plus the two extra
+        #     `data\<family>.version` redirects. Reuses build_overlay.py verbatim — invariant 3.
+        import struct as _struct
+        compdir = work / "companions"; compdir.mkdir()
+        hi_hdr3 = _struct.unpack_from("<11I", (cur / f"{stream}.manifest").read_bytes(), 4)[3]
+        r = subprocess.run(["python3", str(LIB / "build_overlay.py"), str(cur / stream), "NONE",
+                            f"{stream}.manifest", str(compdir), "static_l_mod", str(hi_hdr3)],
+                           capture_output=True, text=True)
+        if not (compdir / "static_l_mod.manifest").exists():
+            sys.exit(f"error: low-LOD twin (static_l_mod) build failed:\n{r.stdout}{r.stderr}")
+        dlog("[debug] low-LOD twin: " + r.stdout.strip())
+        wb_big, wb_arch, _wva, _wvb = _install_overlay_stream(cfg, "worldbuilder_2")
+        _extract_stream(wb_big, wb_arch, "worldbuilder_2")           # -> chain/worldbuilder_2.*
+        r = subprocess.run(["python3", str(LIB / "build_overlay.py"), str(chain / "worldbuilder_2"), "NONE",
+                            "worldbuilder_2.manifest", str(compdir), "worldbuilder_mod"],
+                           capture_output=True, text=True)
+        if not (compdir / "worldbuilder_mod.manifest").exists():
+            sys.exit(f"error: worldbuilder companion build failed:\n{r.stdout}{r.stderr}")
+        dlog("[debug] worldbuilder companion: " + r.stdout.strip())
+        print("  companions: static_l_mod (low-LOD twin) + worldbuilder_mod + 2 .version redirects (0017 loadable recipe)")
+
         entries = [(f"data\\{stream}.{ext}", (cur / f"{stream}.{ext}").read_bytes()) for ext in _STREAM_EXTS]
+        entries += [(f"data\\static_l_mod.{ext}", (compdir / f"static_l_mod.{ext}").read_bytes()) for ext in _STREAM_EXTS]
+        entries += [(f"data\\worldbuilder_mod.{ext}", (compdir / f"worldbuilder_mod.{ext}").read_bytes()) for ext in _STREAM_EXTS]
         if ver_bytes is not None:
             entries.append((f"data\\{family}.version", ver_bytes))   # data\static.version = b"_mod\n"
+        entries.append(("data\\static_l.version", b"_mod\n"))        # 0017: low-LOD family redirect
+        entries.append(("data\\worldbuilder.version", b"_mod\n"))    # 0017: worldbuilder family redirect
         pack_big.pack(str(bigpath), entries)
         with open(bigpath, "rb") as fh:
             os.fsync(fh.fileno())
@@ -3910,6 +4009,716 @@ def cmd_model_clone(args) -> int:
           f"and `<Include source=\"ART:{id_map[container_id]}.w3x\"/>` is NOT needed — the sources are "
           f"compiled directly from src/.")
     return 0
+
+
+def _sdk_toplevel_block(sdk, inst: str, want_type: str | None = None):
+    """Locate an asset's authoring XML in the SDK and return (filepath, tag, block_lines) for the
+    enclosing TOP-LEVEL element — the shared primitive behind `mod add` / `inspect --source` / the
+    scaffolder (grep for id, prefer non-map authoring files, extract via _find_toplevel_block).
+    Returns None if the id is absent or appears only as a nested reference."""
+    import subprocess
+    r = subprocess.run(["grep", "-rlF", f'id="{inst}"', str(sdk)], capture_output=True, text=True)
+    files = [f for f in r.stdout.splitlines() if f]
+    files.sort(key=lambda f: ("/maps/" in f.lower(), f))   # authoring files before maps
+    for fp in files:
+        lines = Path(fp).read_text(encoding="utf-8", errors="replace").splitlines()
+        found = _find_toplevel_block(lines, inst, want_type)
+        if found:
+            tag, start, end = found
+            return (fp, tag, lines[start:end + 1])
+    return None
+
+
+def cmd_unit_new(args) -> int:
+    """Scaffold a brand-NEW buildable GameObject — the capstone over findings 0052/0054/0055.
+
+    Emits the three wiring assets a from-scratch unit needs, in the proven Strider/Prowler shape, with
+    every trap each finding cost a day on closed by construction (see lib/unit_scaffold.py):
+
+      * the GameObject (`src/<id>.xml`) — inheritFrom a base, a fresh Draw around the NEW model
+        (its <Model> ref becomes concrete at build time — 0054), weaponless;
+      * the build command + menu join (`src/<id>Build.xml`) — a UNIT_BUILD LogicCommand and a
+        LogicCommandSet override that REPRODUCES every shipped <Cmd> of the target menu (read from the
+        SDK) plus the new button (a dropped entry crashes at match start — 0052); the stream's
+        auto-orderer sequences set->command->object dependencies-first;
+      * the string labels (Name:/Desc:/Type:) in mod.toml's [strings] (a missing one crashes the
+        button).
+
+    With --like <ShippedUnit>, the chassis (ArmorSet / LocomotorSet / Geometry / VisionInfo and the
+    Draw's AnimationStates) is borrowed from that unit and its art stem swapped to the new model's, so
+    a unit whose model was `model clone`d from the same donor animates out of the box. Weapons are a
+    deliberate follow-up: arm it with `hardpoint add` + `fx-map` + `loadout-lint` (0055)."""
+    sys.path.insert(0, str(LIB))
+    import unit_scaffold as us
+
+    cfg = read_config()
+    (sdk,) = _need(cfg, "sdk")
+    proj = Path(args.project).resolve()
+    spec_mod = _read_mod_spec(proj)
+    srcdir = proj / "src"
+    if not srcdir.is_dir():
+        sys.exit(f"error: no src/ in project {proj} — scaffold it first with `openwrath mod new`.")
+
+    spec = us.UnitSpec(
+        unit_id=args.id, model=args.model, menu=args.menu,
+        base=args.base, base_include=args.base_include or f"DATA:BaseObjects/{args.base}.xml",
+        side=args.side, display_name=args.display_name or "",
+        description=args.description or "", type_name=args.type_name or "",
+        build_cost=args.build_cost, build_time=args.build_time, max_health=args.max_health,
+        donor=args.like,
+    )
+
+    # Borrow the chassis from --like (reads the shipped unit's authoring XML; art stem swapped so a
+    # cloned-from-donor model animates with the donor's own AnimationStates).
+    if args.like:
+        hit = _sdk_toplevel_block(sdk, args.like, "GameObject")
+        if not hit:
+            sys.exit(f"error: --like unit '{args.like}' not found as a top-level GameObject in the SDK "
+                     f"({sdk}). Try `openwrath inspect --source {args.like}`.")
+        _, _, block_lines = hit
+        block = "\n".join(block_lines)
+        draws = us.find_child(block, "Draws")
+        drawmod = us.find_draw_module(draws) if draws else None
+        old_stem = args.donor_stem or (us.detect_model_stem(drawmod[1]) if drawmod else None)
+        new_stem = args.model.rsplit("_", 1)[0]
+        swap = (lambda t: us.swap_model_stem(t, old_stem, new_stem)) if old_stem else (lambda t: t)
+        for attr, tag in (("armor_set", "ArmorSet"), ("locomotor_set", "LocomotorSet"),
+                          ("geometry", "Geometry"), ("vision_info", "VisionInfo")):
+            child = us.find_child(block, tag)
+            if child:
+                setattr(spec, attr, swap(child))
+        # Animation states only port into the ScriptedModelDraw the scaffold emits — a wheeled
+        # TruckDraw's states would not, so borrow them only from a matching module type (honest skip).
+        anim_note = ""
+        if drawmod and drawmod[0] == "ScriptedModelDraw":
+            spec.animation_states = [swap(a) for a in us.find_children(drawmod[1], "AnimationState")]
+        elif drawmod:
+            anim_note = f"; {drawmod[0]} animations NOT ported (needs a ScriptedModelDraw donor)"
+        nblk = sum(1 for a in ("armor_set", "locomotor_set", "geometry", "vision_info")
+                   if getattr(spec, a))
+        print(f"  borrowed chassis from {args.like}"
+              + (f" (art stem {old_stem} -> {new_stem})" if old_stem else "")
+              + f": {nblk} block(s) + {len(spec.animation_states)} animation state(s){anim_note}")
+        if spec.animation_states:
+            print(f"    (anims reference the SHIPPED {old_stem}_* animations by name — they drive the "
+                  f"new unit only if its skeleton shares {args.like}'s bone names, as a clone does; "
+                  f"verify in-game)")
+
+    # The menu join: reproduce every shipped <Cmd> + splice the new button (0052).
+    menu_hit = _sdk_toplevel_block(sdk, args.menu, "LogicCommandSet")
+    if not menu_hit:
+        sys.exit(f"error: menu '{args.menu}' not found as a top-level LogicCommandSet in the SDK. "
+                 f"Find a build menu with `openwrath find {args.menu}` (it is the CommandSet of the "
+                 f"structure that should build this unit).")
+    _, _, menu_lines = menu_hit
+    shipped = us.extract_cmds("\n".join(menu_lines))
+    cmd_id = us.command_id(args.id)
+    try:
+        cmds = us.insert_cmd(shipped, cmd_id, args.after)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+
+    obj_xml = us.gameobject_source(spec)
+    bld_xml = us.build_commands_source(spec, cmds)
+    obj_rel = f"src/{args.id}.xml"
+    bld_rel = f"src/{args.id}Build.xml"
+    obj_path, bld_path = proj / obj_rel, proj / bld_rel
+    if (obj_path.exists() or bld_path.exists()) and not args.force:
+        sys.exit(f"error: {obj_path.name} / {bld_path.name} already exist (pass --force to overwrite).")
+
+    print(f"\nscaffold new unit {args.id}  (model {args.model}, menu {args.menu})")
+    print(f"  menu join: {len(shipped)} shipped command(s) reproduced + {cmd_id} "
+          f"{'after ' + args.after if args.after else 'appended'}")
+    if not args.write:
+        print(f"\n  (dry run — pass --write to create {obj_rel}, {bld_rel} and register them)")
+        return 0
+
+    obj_path.write_text(obj_xml, encoding="utf-8")
+    bld_path.write_text(bld_xml, encoding="utf-8")
+    srcs = spec_mod.get("sources", [])
+    for rel in (obj_rel, bld_rel):                 # object before its build command (dep order)
+        if rel not in srcs:
+            srcs.append(rel)
+    spec_mod["sources"] = srcs
+    strings = dict(spec_mod.get("strings") or {})
+    strings.update(us.string_labels(spec))
+    spec_mod["strings"] = strings
+    _write_mod_spec(proj, spec_mod)
+
+    print(f"  ✓ wrote {obj_rel}")
+    print(f"  ✓ wrote {bld_rel}")
+    print(f"  ✓ registered both sources + {len(us.string_labels(spec))} string label(s) in mod.toml")
+    if not (spec.locomotor_set and spec.armor_set):
+        print("\n  ⚠ fill the TODO LocomotorSet/ArmorSet in the GameObject (or re-run with --like a "
+              "shipped unit) — a vehicle with no locomotor cannot move.")
+    print("\n  next:")
+    print(f"    1. weapons — openwrath hardpoint add {proj.name}/src --at X,Y,Z --name FX_GUN --slot 1 --write")
+    print(f"       then wire the WeaponSetUpdate + (for lasers) the LaserState triad; check with")
+    print(f"       openwrath loadout-lint {proj.name}/src   and   openwrath fx-map <donor> <effect>")
+    print(f"    2. build  — openwrath mod build-local {proj.name}   (auto-orders the chain: 0052; "
+          f"retypes the model ref concrete: 0054)")
+    print(f"    3. play   — openwrath mod activate {spec_mod.get('name', proj.name)}  (standard map, local only)")
+    return 0
+
+
+def _hardpoint_lib():
+    """Import lib/hardpoint (the pure placement core). It reuses the shared w3x_xml reader, so there is
+    no second pivot/mesh parser to drift (invariant 3)."""
+    sys.path.insert(0, str(LIB))
+    import hardpoint
+    return hardpoint
+
+
+def _parse_point(s: str):
+    """Parse an 'X,Y,Z' feature point in the model's stored coordinate space (the space the preview /
+    the raw <Vertices> are in: +X front, +Y left, +Z up for a KW unit)."""
+    parts = [p for p in re.split(r"[,\s]+", s.strip()) if p]
+    if len(parts) != 3:
+        sys.exit(f"error: --at wants 'X,Y,Z' (3 numbers), got {s!r}")
+    try:
+        return tuple(float(x) for x in parts)
+    except ValueError:
+        sys.exit(f"error: --at has a non-number: {s!r}")
+
+
+def _load_hp_model(hp, args):
+    srcdir = Path(args.src).resolve()
+    if not srcdir.is_dir():
+        sys.exit(f"error: {srcdir} is not a directory (point at a mod's src/ folder or its root).")
+    # Accept the mod ROOT too: if this dir has no W3DContainer but its src/ does, descend into src/.
+    if not any(srcdir.glob("W3DContainer.*.xml")) and (srcdir / "src").is_dir() \
+            and any((srcdir / "src").glob("W3DContainer.*.xml")):
+        srcdir = srcdir / "src"
+    try:
+        return hp.load_model(srcdir, Path(args.container).resolve() if getattr(args, "container", None) else None)
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(f"error: {e}")
+
+
+def cmd_hardpoint_add(args) -> int:
+    """Place a weapon fire/launch bone at a mesh FEATURE — correctly, by construction.
+
+    The coordinate bug that cost finding 0055 a day (treating a raw mesh vertex as a WORLD point and
+    subtracting the skinning bone's offset, which double-displaces the weapon) is made unrepresentable
+    here: the tool snaps your point to the nearest real vertex, reads THAT vertex's position-reference
+    bone (its channel-0 BoneInfluence — finding 0036), and emits a child pivot of that bone whose local
+    <Translation> IS the vertex's raw stored coordinate. No world<->local math, no overfit constant —
+    it reads the actual binding, so a feature on a leg resolves to the leg bone, not the hull.
+
+    Verify visually with `openwrath hardpoint preview` (the marker lands on the exact vertex), then
+    paste the printed draw wiring. --write appends the <Pivot> to the hierarchy (append-only: every
+    existing pivot index, and the mesh/container refs to them, stay put — finding 0047)."""
+    hp = _hardpoint_lib()
+    model = _load_hp_model(hp, args)
+    point = _parse_point(args.at)
+    try:
+        p = hp.resolve(model, point, args.name, mesh_filter=args.mesh)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    idx = hp.new_pivot_index(model)
+
+    print(f"hardpoint {p.name}  ({model.container.name} / {model.hierarchy.name})")
+    print(f"  requested point : ({point[0]:g}, {point[1]:g}, {point[2]:g})  [model/stored space]")
+    print(f"  snapped to      : vertex #{p.vertex_index} of {p.mesh_name}  "
+          f"= ({p.vertex_coord[0]:.4f}, {p.vertex_coord[1]:.4f}, {p.vertex_coord[2]:.4f})   "
+          f"(distance {p.snap_distance:.3f})")
+    print(f"  reference bone  : {p.parent_name} (pivot {p.parent_index})  via {p.ref_via}")
+    print(f"  => new pivot    : Parent={p.parent_index}  "
+          f"LOCAL Translation=({p.local_translation[0]:.4f}, {p.local_translation[1]:.4f}, "
+          f"{p.local_translation[2]:.4f})  [= the raw vertex coord, finding 0055/0036]")
+    if p.snap_distance > args.snap_warn:
+        print(f"  ⚠ nearest vertex is {p.snap_distance:.2f} from your point (> {args.snap_warn:g}). "
+              f"If that is not the feature you meant, preview first or pick a closer point.")
+
+    if args.write:
+        text = model.hierarchy_path.read_text(encoding="utf-8")
+        try:
+            new_text = hp.insert_pivot(text, p)
+        except ValueError as e:
+            sys.exit(f"error: not written — {e}")
+        model.hierarchy_path.write_text(new_text, encoding="utf-8")
+        print(f"\n  ✓ appended <Pivot {p.name}> as pivot index {idx} in {model.hierarchy_path.name}")
+    else:
+        print(f"\n  (dry run — pass --write to append this pivot as index {idx} to "
+              f"{model.hierarchy_path.name})")
+        print("\n  pivot to add:\n")
+        for ln in hp.pivot_xml_block(p).rstrip("\n").splitlines():
+            print(f"  {ln}")
+
+    print("\n  then wire the weapon into the main ScriptedModelDraw:")
+    for ln in hp.wiring_snippet(p.name, args.slot, args.kind).splitlines():
+        print(f"    {ln}")
+    if args.slot is None:
+        print("    (pass --slot N to print the WeaponFireFXBone/WeaponLaunchBone lines for a slot)")
+    return 0
+
+
+def cmd_hardpoint_list(args) -> int:
+    """Audit a model's pivots, flagging which carry mesh geometry and which are pure attach/fire/FX
+    bones (what a hardpoint is). Reads the mod's decompiled src/ via the shared reader."""
+    hp = _hardpoint_lib()
+    model = _load_hp_model(hp, args)
+    rows = hp.list_hardpoints(model)
+    print(f"pivots of {model.hierarchy.name}  ({len(rows)} total; "
+          f"{sum(1 for r in rows if not r.geometry_bound)} unbound attach/FX)")
+    wn = max((len(r.name) for r in rows), default=4)
+    wp = max((len(r.parent_name) for r in rows), default=6)
+    for r in rows:
+        tag = "   " if r.geometry_bound else "FX "
+        t = r.translation
+        print(f"  {tag}#{r.index:<3} {r.name:<{wn}}  parent {r.parent_name:<{wp}} (#{r.parent_index:<2})  "
+              f"T=({t[0]:8.2f},{t[1]:8.2f},{t[2]:8.2f})")
+    print("\n  FX = no mesh rides this pivot → free to use as a fire/launch/attach bone.")
+    return 0
+
+
+def cmd_hardpoint_preview(args) -> int:
+    """Render the model's mesh(es) in stored (bind) coordinate space with a marker on every existing
+    hardpoint bone and on each --at point (snapped to its nearest vertex, so the marker sits on the
+    exact vertex whose coord becomes the bone translation — the decidable 'did it land on the feature?'
+    check, no engine needed). Reuses the Blender runner (`openwrath blender`), so it needs the add-on
+    installed; it computes NO world positions (invariant: no engine RE)."""
+    hp = _hardpoint_lib()
+    model = _load_hp_model(hp, args)
+    points = []
+    for s in (args.at or []):
+        pt = _parse_point(s)
+        p = hp.resolve(model, pt, "preview", mesh_filter=args.mesh)
+        points.append((p.name, p.vertex_coord, p.snap_distance, p.mesh_name))
+    return _render_hardpoint_preview(args, model, points)
+
+
+_HP_PREVIEW_BPY = r'''
+import bpy, json, math, sys, mathutils
+args = sys.argv[sys.argv.index("--") + 1:]
+data = json.load(open(args[0])); out_front, out_back = args[1], args[2]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+# meshes (raw stored coords)
+allv = []
+for mi, m in enumerate(data["meshes"]):
+    verts = [tuple(v) for v in m["verts"]]; faces = [tuple(f) for f in m["faces"]]
+    allv += verts
+    me = bpy.data.meshes.new(m["name"]); me.from_pydata(verts, [], faces); me.update()
+    for p in me.polygons: p.use_smooth = True
+    ob = bpy.data.objects.new(m["name"], me); bpy.context.collection.objects.link(ob)
+    mat = bpy.data.materials.new("m%d" % mi); mat.use_nodes = True
+    b = mat.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (0.09, 0.09, 0.12, 1.0); b.inputs["Roughness"].default_value = 0.6
+    ob.data.materials.append(mat)
+# markers
+R = data.get("marker_radius", 4.0)
+for mk in data["markers"]:
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=R, location=tuple(mk["pos"]))
+    s = bpy.context.active_object; col = mk["color"]
+    mm = bpy.data.materials.new(mk["name"]); mm.use_nodes = True
+    bb = mm.node_tree.nodes["Principled BSDF"]
+    bb.inputs["Base Color"].default_value = (*col, 1.0)
+    bb.inputs["Emission Color"].default_value = (*col, 1.0); bb.inputs["Emission Strength"].default_value = 4.0
+    s.data.materials.append(mm)
+    for p in s.data.polygons: p.use_smooth = True
+# lights + world
+for loc, e in [((160,160,200),4.0), ((-160,-120,160),2.0)]:
+    l = bpy.data.lights.new("L","SUN"); l.energy = e
+    o = bpy.data.objects.new("L", l); o.location = loc
+    o.rotation_euler = (math.radians(55),0,math.radians(135)); bpy.context.collection.objects.link(o)
+w = bpy.data.worlds.new("w"); w.use_nodes = True
+w.node_tree.nodes["Background"].inputs[0].default_value = (0.05,0.05,0.06,1)
+w.node_tree.nodes["Background"].inputs[1].default_value = 0.4; bpy.context.scene.world = w
+xs=[v[0] for v in allv]; ys=[v[1] for v in allv]; zs=[v[2] for v in allv]
+ctr=((min(xs)+max(xs))/2,(min(ys)+max(ys))/2,(min(zs)+max(zs))/2)
+span=max(max(xs)-min(xs),max(ys)-min(ys),max(zs)-min(zs)); dist=span*2.0+40
+def render(fn, az, el):
+    cam_d=bpy.data.cameras.new("c"); cam=bpy.data.objects.new("c",cam_d); bpy.context.collection.objects.link(cam)
+    a,e=math.radians(az),math.radians(el)
+    cam.location=(ctr[0]+dist*math.cos(e)*math.cos(a),ctr[1]+dist*math.cos(e)*math.sin(a),ctr[2]+dist*math.sin(e))
+    d=mathutils.Vector(ctr)-cam.location; cam.rotation_euler=d.to_track_quat('-Z','Y').to_euler()
+    sc=bpy.context.scene; sc.camera=cam
+    engs=[x.identifier for x in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items]
+    sc.render.engine='BLENDER_EEVEE_NEXT' if 'BLENDER_EEVEE_NEXT' in engs else 'BLENDER_EEVEE'
+    sc.render.resolution_x=1100; sc.render.resolution_y=760; sc.render.filepath=fn
+    bpy.ops.render.render(write_still=True); bpy.data.objects.remove(cam, do_unlink=True)
+render(out_front, 35, 26); render(out_back, 215, 28)
+print("HP_PREVIEW_OK")
+'''
+
+
+def _render_hardpoint_preview(args, model, points) -> int:
+    """Headless Blender render of the model's mesh(es) in stored space with a marker on each --at
+    point (snapped to its nearest vertex). Geometry and markers share ONE space (the raw <Vertices>),
+    so a marker sitting on the feature IS the decidable placement check — no world transform, no
+    engine. Requires Blender on PATH (add/list deliver their value without it)."""
+    import shutil, subprocess, tempfile, json as _json
+    blender = shutil.which("blender")
+    if not blender:
+        sys.exit("error: 'blender' not on PATH. `hardpoint add`/`list` work without it; install "
+                 "Blender (and `openwrath blender install`) to render a preview.")
+    meshes = [{"name": m.render_name.split(".")[-1],
+               "verts": [list(v) for v in m.geo.positions],
+               "faces": [list(t) for t in m.geo.triangles]} for m in model.meshes]
+    markers = []
+    for (name, coord, dist, mesh_name) in points:
+        markers.append({"name": name, "pos": list(coord), "color": [0.1, 1.0, 0.2]})
+    if not markers:
+        print("  (no --at points given — rendering the bare model; add --at X,Y,Z to mark a hardpoint)")
+    data = {"meshes": meshes, "markers": markers, "marker_radius": args.marker_radius}
+    outdir = Path(args.out).resolve() if args.out else Path(tempfile.mkdtemp(prefix="ow-hp-"))
+    outdir.mkdir(parents=True, exist_ok=True)
+    front = outdir / "hardpoints_front.png"
+    back = outdir / "hardpoints_back.png"
+    with tempfile.NamedTemporaryFile("w", suffix="_hpdata.json", delete=False) as fh:
+        _json.dump(data, fh); dataf = fh.name
+    with tempfile.NamedTemporaryFile("w", suffix="_hp.py", delete=False) as fh:
+        fh.write(_HP_PREVIEW_BPY); scriptf = fh.name
+    try:
+        for (name, coord, dist, mesh_name) in points:
+            print(f"  marker {name}: snapped vertex of {mesh_name} at "
+                  f"({coord[0]:.2f},{coord[1]:.2f},{coord[2]:.2f}) (dist {dist:.2f})")
+        print(f"\n  rendering (headless Blender) …")
+        r = subprocess.run([blender, "--background", "--python", scriptf, "--", dataf,
+                            str(front), str(back)], capture_output=True, text=True)
+        if "HP_PREVIEW_OK" not in r.stdout:
+            sys.stderr.write(r.stdout[-2000:] + "\n" + r.stderr[-2000:] + "\n")
+            sys.exit("error: Blender render failed (see output above).")
+    finally:
+        os.unlink(dataf); os.unlink(scriptf)
+    print(f"\n  ✓ wrote:\n    {front}\n    {back}")
+    print("  check each green marker sits ON the feature. If it does, the hardpoint is correct "
+          "(same space as the geometry).")
+    return 0
+
+
+def _model_condition_flags(xsd_path=None) -> list[str]:
+    """The authoritative ModelConditionState / AnimationState condition flags: the ``ModelConditionFlagType``
+    enumeration in ``schemas/kw/xsd/Includes/ModelState.xsd`` — the compiler's OWN schema, the single source
+    of truth (invariant 3). Returned in schema order, de-duplicated. This is what `ConditionsYes` / `ConditionsNo`
+    accept; grepping the SDK for 'what conditions exist' guesses from USAGE and misses schema-valid-but-unused
+    flags (the USING_WEAPON_D/E case). ``xsd_path`` overrides the schema location (for tests)."""
+    import xml.etree.ElementTree as ET
+    xsd = Path(xsd_path) if xsd_path else openwrath_dir() / "schemas" / "kw" / "xsd" / "Includes" / "ModelState.xsd"
+    if not xsd.is_file():
+        sys.exit(f"error: schema not found at {xsd} (run `openwrath fetch-sdk` to populate schemas/kw/xsd).")
+    XS = "{http://www.w3.org/2001/XMLSchema}"
+    root = ET.parse(str(xsd)).getroot()
+    for st in root.iter(f"{XS}simpleType"):
+        if st.get("name") == "ModelConditionFlagType":
+            seen, out = set(), []
+            for e in st.iter(f"{XS}enumeration"):
+                v = e.get("value")
+                if v and v not in seen:
+                    seen.add(v); out.append(v)
+            return out
+    sys.exit("error: ModelConditionFlagType not found in ModelState.xsd (schema shape changed?).")
+
+
+def _condition_usage(sdk: str, flags: list[str]) -> dict:
+    """Whole-word occurrences of each flag across the SDK authoring source (*.xml), in one grep pass —
+    a USAGE signal, honestly labelled. A flag with 0 shipped uses is a hint it may be inert, never a
+    proof the engine ignores it (no engine RE)."""
+    import subprocess
+    from collections import Counter
+    pat = r"\b(" + "|".join(re.escape(f) for f in flags) + r")\b"
+    r = subprocess.run(["grep", "-rhoE", "--include=*.xml", pat, sdk], capture_output=True, text=True)
+    return Counter(x for x in r.stdout.split() if x)
+
+
+def cmd_conditions(args) -> int:
+    """List the valid ModelConditionState / AnimationState condition flags from the schema, annotated
+    with how often each is used in your SDK source. The honest answer to 'does USING_WEAPON_D exist?':
+    schema-valid, but 0 shipped uses — so the schema accepts it, yet nothing EA shipped relies on it
+    (a hint, not a ruling on the engine — no RE)."""
+    import json as _json
+    flags = _model_condition_flags()
+    cfg = {}
+    try:
+        cfg = read_config()
+    except SystemExit:
+        cfg = {}
+    sdk = cfg.get("sdk")
+    counts, have_usage = {}, False
+    if sdk and Path(sdk).is_dir():
+        counts = _condition_usage(sdk, flags)
+        have_usage = True
+    pat = (args.pattern or "").lower()
+    rows = [f for f in flags if pat in f.lower()]
+    if args.unused:
+        if not have_usage:
+            sys.exit("error: --unused needs a configured SDK (set `sdk` in config) to count usage.")
+        rows = [f for f in rows if counts.get(f, 0) == 0]
+
+    if args.json:
+        print(_json.dumps({
+            "schema": "schemas/kw/xsd/Includes/ModelState.xsd:ModelConditionFlagType",
+            "total": len(flags), "filter": args.pattern,
+            "flags": [{"flag": f, "sdk_uses": (counts.get(f, 0) if have_usage else None)} for f in rows],
+        }, indent=2))
+        return 0
+
+    print(f"ModelConditionState / AnimationState condition flags  "
+          f"({len(flags)} in schema; showing {len(rows)}{f'  filter={args.pattern!r}' if args.pattern else ''})")
+    print("  authority: schemas/kw/xsd/Includes/ModelState.xsd  (ModelConditionFlagType)")
+    if have_usage:
+        print("  'SDK uses' = whole-word occurrences in your SDK source; schema-valid ≠ engine-honored "
+              "(no RE) — 0 uses is a hint, not proof.\n")
+    else:
+        print("  (configure `sdk` to also show shipped-usage counts)\n")
+    w = max((len(f) for f in rows), default=4)
+    for f in rows:
+        if have_usage:
+            n = counts.get(f, 0)
+            tail = f"{n:>6}" + ("   (schema-valid, unused in shipped data)" if n == 0 else "")
+            print(f"  {f:<{w}}  {tail}")
+        else:
+            print(f"  {f}")
+    if not rows:
+        print("  (no flags match)")
+    return 0
+
+
+def _fx_map(ufile: str):
+    """Map a unit source's DRAW-side particle FX: every ParticleSysBone, with the draw module it lives
+    in, the bone it rides, the particle template it plays, and the ModelConditionState/AnimationState
+    condition that GATES it. This is the structural answer to 'where does this unit's visible <flame/
+    glow/smoke> actually come from' — it is produced in the DRAW by particles, NOT by the weapon or its
+    projectile (finding 0055). Pure source reading (format/data, allowed); it asserts nothing about the
+    engine. Returns (draws, orphans) where draws is an ordered list of module dicts."""
+    import xml.etree.ElementTree as ET
+    root = ET.parse(ufile).getroot()
+
+    def local(t):
+        return t.rsplit("}", 1)[-1]
+    parent = {c: p for p in root.iter() for c in p}
+
+    def ancestors(e):
+        while e in parent:
+            e = parent[e]
+            yield e
+
+    def nearest_draw(e):
+        for a in ancestors(e):
+            if local(a.tag).endswith("Draw"):
+                return a
+        return None
+
+    def gate_of(e):
+        for a in ancestors(e):
+            if local(a.tag) in ("ModelConditionState", "AnimationState"):
+                cy, cn = a.get("ConditionsYes"), a.get("ConditionsNo")
+                label = local(a.tag)
+                if cy:
+                    return f"{cy}"
+                if cn:
+                    return f"NOT({cn})"
+                return "DEFAULT" if label == "ModelConditionState" else "(idle)"
+        return "(ungated)"
+
+    def draw_model(d):
+        for e in d.iter():
+            if local(e.tag) == "Model" and e.get("Name"):
+                return e.get("Name")
+        return None
+
+    # Group ParticleSysBone under their draw module, preserving document order.
+    order: list = []
+    by_draw: dict = {}
+    for e in root.iter():
+        if local(e.tag) != "ParticleSysBone":
+            continue
+        d = nearest_draw(e)
+        key = id(d) if d is not None else 0
+        if key not in by_draw:
+            info = {
+                "tag": local(d.tag) if d is not None else "(no draw)",
+                "id": (d.get("id") if d is not None else None) or "(unnamed)",
+                "model": draw_model(d) if d is not None else None,
+                "attach": d.get("AttachToBoneInAnotherModule") if d is not None else None,
+                "psbs": [],
+            }
+            by_draw[key] = info
+            order.append(key)
+        by_draw[key]["psbs"].append({
+            "bone": e.get("BoneName"),
+            "template": e.get("FXParticleSystemTemplate"),
+            "follow": (e.get("FollowBone", "false").lower() == "true"),
+            "gate": gate_of(e),
+        })
+    draws = [by_draw[k] for k in order]
+    # Also note any other FX-draw module types present (laser beams, tracers), for orientation.
+    other = sorted({local(e.tag) for e in root.iter()
+                    if local(e.tag).endswith("Draw") and local(e.tag) != "ScriptedModelDraw"})
+    includes = [e.get("source") for e in root.iter()
+                if local(e.tag) == "Include" and e.get("source")]
+    return draws, other, includes
+
+
+def cmd_fx_map(args) -> int:
+    """Explain how a unit produces its visible FX: the draw-side ParticleSysBone map, grouped by draw
+    module and gating condition. Answers the 'we didn't spot the flame mechanism' problem — point it at
+    a reference unit that HAS the effect (e.g. NODFlameTank) and it shows the exact modules/bones/
+    conditions to copy. Reads source only; no engine claims."""
+    import json as _json
+    unit = args.unit
+    if Path(unit).is_file():
+        ufile = unit
+    else:
+        cfg = read_config()
+        (sdk,) = _need(cfg, "sdk")
+        ufile = _find_unit_source(sdk, unit)
+        if not ufile:
+            sys.exit(f'error: no SDK source declares id="{unit}" (and it is not a file path).')
+    draws, other, includes = _fx_map(ufile)
+    kw = (args.capability or "").lower()
+    if kw:
+        for d in draws:
+            d["psbs"] = [p for p in d["psbs"]
+                         if kw in (p["template"] or "").lower() or kw in (p["bone"] or "").lower()]
+        draws = [d for d in draws if d["psbs"]]
+
+    if args.json:
+        print(_json.dumps({"unit_file": Path(ufile).name, "capability": args.capability,
+                           "draws": draws, "other_draw_modules": other, "includes": includes}, indent=2))
+        return 0
+
+    total = sum(len(d["psbs"]) for d in draws)
+    print(f"FX map — {Path(ufile).name}"
+          f"{f'  (capability filter: {args.capability!r})' if args.capability else ''}")
+    print(f"  {total} particle-FX bone(s) across {len(draws)} draw module(s). The visible FX is produced "
+          f"HERE (draw particles), not by the weapon/projectile.\n")
+    for d in draws:
+        head = f"  [{d['id']}]  {d['tag']}"
+        extra = []
+        if d["model"]:
+            extra.append(f"Model={d['model']}")
+        if d["attach"]:
+            extra.append(f"attach→{d['attach']}")
+        if extra:
+            head += "   " + "  ".join(extra)
+        print(head)
+        # group this module's psbs by gate, preserving first-seen order
+        gates: list = []
+        gmap: dict = {}
+        for p in d["psbs"]:
+            if p["gate"] not in gmap:
+                gmap[p["gate"]] = []
+                gates.append(p["gate"])
+            gmap[p["gate"]].append(p)
+        for g in gates:
+            print(f"      when {g}:")
+            for p in gmap[g]:
+                fb = "  (FollowBone)" if p["follow"] else ""
+                print(f"        {p['bone']:<14} ← {p['template']}{fb}")
+        print()
+    if other:
+        print(f"  other FX draw modules present (not particle bones): {', '.join(other)}")
+    if not draws and includes:
+        print("  no ParticleSysBone in this file — its draw may be in an include:")
+        for s in includes:
+            print(f"    <Include source=\"{s}\" />")
+    elif not draws:
+        print("  no ParticleSysBone found" + (f" matching {args.capability!r}" if args.capability else ""))
+    return 0
+
+
+def _loadout_lint(pr):
+    """Pure loadout linter over parsed sources ``pr`` = [(file, root), …]. Flags silent-no-error traps
+    from arming a unit (findings 0050/0055). Reports STRUCTURAL facts + documented-companion gaps; it
+    never asserts engine runtime behaviour (no RE) — each message states what is present/absent and the
+    documented consequence, for the modder to judge. Returns findings: {level, code, where, msg}."""
+    def local(t):
+        return t.rsplit("}", 1)[-1]
+
+    def _f(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    activate: dict = {}        # LaserId -> set(file) from ActivateLaserNugget (weapons)
+    states: dict = {}          # LaserId -> set(file) from LaserState (behavior)
+    laserdraw_files = set()
+    min_range = []             # (weapon_id, file, value)
+    auto_no = []               # (file, module_id)
+    pivot_names = set()
+    weapon_bones = []          # (bone, file, element)
+    saw_hierarchy = False
+
+    for f, root in pr:
+        fn = Path(f).name
+        for e in root.iter():
+            t = local(e.tag)
+            if t == "ActivateLaserNugget":
+                activate.setdefault(e.get("LaserId", "0"), set()).add(fn)
+            elif t == "LaserState":
+                states.setdefault(e.get("LaserId", "0"), set()).add(fn)
+            elif t == "LaserDraw":
+                laserdraw_files.add(fn)
+            elif t == "WeaponTemplate":
+                mr = e.get("MinimumAttackRange")
+                if mr and _f(mr) > 0:
+                    min_range.append((e.get("id", "?"), fn, mr))
+            elif t == "Pivot":
+                saw_hierarchy = True
+                if e.get("Name"):
+                    pivot_names.add(e.get("Name"))
+            elif t in ("WeaponFireFXBone", "WeaponLaunchBone"):
+                if e.get("BoneName"):
+                    weapon_bones.append((e.get("BoneName"), fn, t))
+            aa = e.get("AutoAcquireEnemiesWhenIdle")
+            if aa is not None and aa.strip().upper().startswith("NO"):
+                auto_no.append((fn, e.get("id") or local(e.tag)))
+
+    findings = []
+    # 1. Laser triad completeness — the headline silent failure (no error, no beam).
+    for lid, files in sorted(activate.items()):
+        if lid not in states:
+            findings.append({"level": "warn", "code": "laser-no-state", "where": ", ".join(sorted(files)),
+                "msg": f'a weapon ActivateLaserNugget uses LaserId={lid}, but no <LaserState LaserId="{lid}"> '
+                       f'is declared — damage/muzzle/impact fire but the BEAM does not render. Add the '
+                       f'LaserState behavior module (the easily-missed 3rd of the laser triad; finding 0050).'})
+    if activate and not laserdraw_files:
+        findings.append({"level": "warn", "code": "laser-no-draw", "where": "(scanned sources)",
+            "msg": "laser weapon(s) present but no <LaserDraw> module in the scanned sources — unless the "
+                   "unit inherits one, no beam renders. Add a LaserDraw to the unit's Draws."})
+    # 2. Weapon bone must resolve to a real pivot (only decidable when a hierarchy is in scope).
+    if saw_hierarchy:
+        for bone, fn, which in weapon_bones:
+            if bone not in pivot_names:
+                findings.append({"level": "warn", "code": "bone-not-in-skeleton", "where": fn,
+                    "msg": f'{which} BoneName="{bone}" is not a pivot in the provided hierarchy — the weapon '
+                           f'would fire from the model origin. Add the bone (`openwrath hardpoint add`) or '
+                           f'fix the name.'})
+    # 3/4. Low-severity notes (common and often intentional — surfaced, not warned).
+    for w, fn, v in min_range:
+        findings.append({"level": "note", "code": "min-attack-range", "where": fn,
+            "msg": f'weapon {w} sets MinimumAttackRange={v} — a close-range dead-zone (no fire at targets '
+                   f'nearer than {v}). Intended for artillery; drop it for point-blank fire (finding 0055).'})
+    for fn, where in auto_no:
+        findings.append({"level": "note", "code": "auto-acquire-off", "where": fn,
+            "msg": f'AutoAcquireEnemiesWhenIdle="NO" ({where}) — the unit won\'t auto-engage idle enemies. '
+                   f'Flip to "YES" / "YES ATTACK_BUILDINGS" if it should.'})
+    return findings
+
+
+def cmd_loadout_lint(args) -> int:
+    """Lint a unit's loadout for silent-no-error traps: an incomplete laser triad (no beam), a weapon
+    bone that isn't in the skeleton (fires from origin), plus notes for a MinimumAttackRange dead-zone
+    and auto-acquire being off. Point it at your mod's src dir (cross-file wiring resolves when the
+    weapon, draw, behavior and hierarchy files are all in the set). Structural facts only — no engine RE."""
+    import json as _json
+    pr = _collect_source_roots(args.paths)
+    findings = _loadout_lint(pr)
+    if args.json:
+        print(_json.dumps({"files": [str(f) for f, _ in pr], "findings": findings}, indent=2))
+        return 0
+    warns = [f for f in findings if f["level"] == "warn"]
+    notes = [f for f in findings if f["level"] == "note"]
+    print(f"loadout-lint — {len(pr)} file(s) scanned; {len(warns)} warning(s), {len(notes)} note(s)\n")
+    mark = {"warn": "⚠ ", "note": "· "}
+    for f in warns + notes:
+        print(f"  {mark.get(f['level'], '  ')}[{f['code']}] {f['where']}")
+        print(f"      {f['msg']}")
+    if not findings:
+        print("  ✓ no known silent-failure traps found in the scanned loadout.")
+    return 1 if warns else 0
 
 
 def _default_stringhashes(cfg: dict) -> str | None:
@@ -6625,6 +7434,31 @@ def main() -> int:
                     "cross-file special-ability wiring resolves when both files are in the set")
     wa.add_argument("--json", action="store_true", help="emit a stable JSON report")
     wa.set_defaults(func=cmd_weapon_audit)
+    lll = sub.add_parser("loadout-lint", parents=[common],
+                         help="lint a unit's loadout for SILENT traps: incomplete laser triad (no beam), "
+                              "a weapon bone missing from the skeleton (fires from origin), + notes for a "
+                              "MinimumAttackRange dead-zone / auto-acquire off")
+    lll.add_argument("paths", nargs="+", help="XML file(s) or dir(s) — your mod's src dir (so the weapon, "
+                     "draw, behavior and hierarchy files all resolve together)")
+    lll.add_argument("--json", action="store_true", help="emit a stable JSON report")
+    lll.set_defaults(func=cmd_loadout_lint)
+    fxm = sub.add_parser("fx-map", parents=[common],
+                         help="explain how a unit produces its visible FX — the draw-side ParticleSysBone "
+                              "map (module/bone/gating-condition), so you can see & copy the mechanism "
+                              "(e.g. the flamethrower's flame is draw particles, not the projectile)")
+    fxm.add_argument("unit", help="unit id (resolved in the SDK) or a path to a source XML file")
+    fxm.add_argument("capability", nargs="?",
+                     help="filter to particle templates/bones containing this substring, e.g. flame")
+    fxm.add_argument("--json", action="store_true", help="emit a stable JSON report")
+    fxm.set_defaults(func=cmd_fx_map)
+    cnd = sub.add_parser("conditions", parents=[common],
+                         help="list valid ModelConditionState/AnimationState condition flags (from the "
+                              "schema) with shipped-SDK usage counts — so you don't grep to learn what exists")
+    cnd.add_argument("pattern", nargs="?", help="case-insensitive substring filter, e.g. WEAPON")
+    cnd.add_argument("--unused", action="store_true",
+                     help="only flags with 0 occurrences in your SDK source (schema-valid but unused)")
+    cnd.add_argument("--json", action="store_true", help="emit a stable JSON report")
+    cnd.set_defaults(func=cmd_conditions)
     sc = _disc("schema", "show a stream's per-type schema hashes + where they DRIFT from our compiler")
     sc.add_argument("--drift-only", dest="drift_only", action="store_true",
                     help="show only types whose hash differs from our compiler (the insert-unsafe ones)")
@@ -6672,6 +7506,91 @@ def main() -> int:
     mcl.add_argument("--stream", help="base stream to decompile the donor from (default: static_common)")
     mcl.add_argument("--target", help="installed mod to read the stream from (default: auto-locate)")
     mcl.set_defaults(func=cmd_model_clone)
+
+    # unit new: the capstone scaffolder — emit the three wiring assets for a brand-new buildable
+    # GameObject with the 0052 (forward-ref/dropped-entry) + 0054 (weak model ref) + strings traps
+    # closed by construction; weapons are the follow-up (hardpoint/fx-map/loadout-lint).
+    unit_g = sub.add_parser("unit", parents=[common],
+                            help="author a brand-new buildable GameObject from scratch — the capstone "
+                                 "that wires the model, build menu and strings together correctly "
+                                 "(findings 0052/0054); arm it afterwards with `hardpoint`"
+                            ).add_subparsers(dest="ucmd", required=True)
+    un = unit_g.add_parser("new", parents=[common],
+                           help="scaffold a new GameObject + its build command + its menu join + "
+                                "string labels into a mod project (dry-run unless --write)")
+    un.add_argument("project", help="mod project dir (needs src/; make it with `openwrath mod new`)")
+    un.add_argument("--id", required=True, help="new GameObject id, e.g. NODProwler")
+    un.add_argument("--model", required=True,
+                    help="new W3DContainer id the unit renders as, e.g. NUPROWLER_SKN "
+                         "(mint it first with `openwrath model clone`)")
+    un.add_argument("--menu", required=True,
+                    help="LogicCommandSet the unit is built from — the CommandSet of the producing "
+                         "structure, e.g. NODDropZoneCommandSet (the Nod War Factory)")
+    un.add_argument("--like", help="shipped GameObject to borrow the chassis from "
+                                   "(ArmorSet/LocomotorSet/Geometry/VisionInfo + the Draw's animations)")
+    un.add_argument("--donor-stem", dest="donor_stem",
+                    help="donor model stem to swap for the new one in borrowed blocks "
+                         "(default: detected from --like's draw, e.g. NUATKBIKE)")
+    un.add_argument("--base", default="BaseVehicle",
+                    help="base object to inheritFrom (default: BaseVehicle)")
+    un.add_argument("--base-include", dest="base_include",
+                    help="DATA: include for the base (default: DATA:BaseObjects/<base>.xml)")
+    un.add_argument("--side", default="NOD", help="faction Side (default: NOD)")
+    un.add_argument("--display-name", dest="display_name", help="in-game name (default: the id)")
+    un.add_argument("--description", help="unit description/tooltip text")
+    un.add_argument("--type-name", dest="type_name", help="unit type line (default: the display name)")
+    un.add_argument("--build-cost", dest="build_cost", type=int, default=1500, help="BuildCost (default 1500)")
+    un.add_argument("--build-time", dest="build_time", type=int, default=10, help="BuildTime (default 10)")
+    un.add_argument("--max-health", dest="max_health", type=int, default=1000, help="ActiveBody MaxHealth (default 1000)")
+    un.add_argument("--after", help="insert the new build button after this command id in the menu "
+                                    "(default: appended at the end)")
+    un.add_argument("--force", action="store_true", help="overwrite existing scaffold files")
+    un.add_argument("--write", action="store_true",
+                    help="actually write the files + register them (default: dry-run preview)")
+    un.set_defaults(func=cmd_unit_new)
+
+    # hardpoint: place weapon fire/launch bones on a skinned model — correct by construction
+    # (finding 0055/0036: a feature's bone-local coord IS the child pivot's local translation).
+    hp_g = sub.add_parser("hardpoint", parents=[common],
+                          help="place/audit weapon fire/launch bones on a model's skeleton — the "
+                               "bone-local coordinate is computed from the mesh binding, not by hand "
+                               "(kills the finding-0055 double-displacement bug)"
+                          ).add_subparsers(dest="hpcmd", required=True)
+    hpa = hp_g.add_parser("add", parents=[common],
+                          help="compute the correct parent bone + local translation for a hardpoint at "
+                               "a mesh feature, and (optionally) append the <Pivot> to the hierarchy")
+    hpa.add_argument("src", help="mod src/ dir (or mod root) holding the decompiled W3D* sources")
+    hpa.add_argument("--at", required=True, metavar="X,Y,Z",
+                     help="feature point in the model's stored space (+X front, +Y left, +Z up); "
+                          "snapped to the nearest vertex")
+    hpa.add_argument("--name", required=True, help="new bone name, e.g. FX_LASER")
+    hpa.add_argument("--slot", type=int, help="weapon slot id to print WeaponFireFXBone/LaunchBone wiring for")
+    hpa.add_argument("--kind", choices=["fire", "launch", "both"], default="both",
+                     help="which weapon-bone lines to print for --slot (default: both)")
+    hpa.add_argument("--mesh", help="restrict the snap to one mesh (sub-object name, e.g. NBM031)")
+    hpa.add_argument("--container", help="explicit W3DContainer path if src/ has more than one")
+    hpa.add_argument("--snap-warn", dest="snap_warn", type=float, default=5.0,
+                     help="warn if the nearest vertex is farther than this from --at (default: 5.0)")
+    hpa.add_argument("--write", action="store_true", help="append the <Pivot> to the hierarchy file")
+    hpa.set_defaults(func=cmd_hardpoint_add)
+    hpl = hp_g.add_parser("list", parents=[common],
+                          help="list the model's pivots, flagging which carry mesh geometry vs which "
+                               "are free attach/fire/FX bones")
+    hpl.add_argument("src", help="mod src/ dir (or mod root)")
+    hpl.add_argument("--container", help="explicit W3DContainer path if src/ has more than one")
+    hpl.set_defaults(func=cmd_hardpoint_list)
+    hpp = hp_g.add_parser("preview", parents=[common],
+                          help="render the model (stored space) with a marker on each --at point, so "
+                               "you can SEE a hardpoint land on its feature before launching the game")
+    hpp.add_argument("src", help="mod src/ dir (or mod root)")
+    hpp.add_argument("--at", action="append", metavar="X,Y,Z",
+                     help="feature point to mark (repeatable); snapped to nearest vertex")
+    hpp.add_argument("--mesh", help="restrict the snap to one mesh (sub-object name)")
+    hpp.add_argument("--container", help="explicit W3DContainer path if src/ has more than one")
+    hpp.add_argument("--marker-radius", dest="marker_radius", type=float, default=4.0,
+                     help="marker sphere radius in model units (default: 4.0)")
+    hpp.add_argument("--out", help="output dir for the PNGs (default: a temp dir)")
+    hpp.set_defaults(func=cmd_hardpoint_preview)
 
     # texture: the Blender edit -> in-game loop's authoring front (stated-tier; finding 0030 route)
     tex_g = sub.add_parser("texture", parents=[common],

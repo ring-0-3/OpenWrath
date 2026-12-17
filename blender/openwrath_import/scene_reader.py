@@ -302,12 +302,29 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
     # existing vertex of any add-geometry edit.
     orig_cap = read_capture(obj.data)
     orig_geo = wx.mesh_geometry_from_capture(orig_cap) if orig_cap is not None else None
+    plan = _pivot_plan_for(arm.data)
+    renumber = plan.old_to_new if (plan is not None and plan.renumbered) else None
     framed_infl = list(live_geo.influences)
     if orig_geo is not None and source_index is not None:
         for i in range(live_geo.vertex_count):
             src = source_index[i]
-            if src is not None and 0 <= src < orig_geo.vertex_count:
-                framed_infl[i] = orig_geo.influences[src]
+            if src is None or not (0 <= src < orig_geo.vertex_count):
+                continue
+            # Preserve the ORIGINAL framing (incl. its weight-0 slot-0 "ghost") ONLY when this
+            # vertex's weighting is UNCHANGED — the byte-exact 0036 case (an unedited or geometry-
+            # only edit). When the author RE-WEIGHTED a wholesale-REPLACED vertex to different
+            # bone(s) than the original vertex that merely shares this index (a NEW skinned mesh
+            # on a reused rig — finding 0049's multi-bone rung), the stash is NOT this vertex's
+            # frame: keep the LIVE influence so the engine anchors it to the bone the author
+            # actually skinned it to (else every new vertex frames against the stash's slot-0 and
+            # the mesh stays locked at bind pose). Gated to the no-renumber case so a skeleton edit
+            # (0047 — live ids already renumbered) is untouched.
+            if renumber is None:
+                live_bones = {b for b, w in live_geo.influences[i] if w > 0}
+                stash_bones = {b for b, w in orig_geo.influences[src] if w > 0}
+                if live_bones and live_bones != stash_bones:
+                    continue  # re-weighted vertex -> keep its live framing
+            framed_infl[i] = orig_geo.influences[src]
     elif (orig_geo is not None and source_index is None
           and orig_geo.vertex_count == live_geo.vertex_count):
         framed_infl = list(orig_geo.influences)  # legacy (non-split) caller: index-aligned
@@ -321,9 +338,7 @@ def _to_bone_local(obj: bpy.types.Object, live_geo: wx.MeshGeometry,
     # the RENUMBERED bone ids (``_group_name_to_bone_id`` already remapped them through the plan),
     # so the reference bone used to order them must be remapped old->new too — otherwise a renumber
     # leaves ``ref`` naming a stale index, and ``_order_reference_first`` injects a bogus weight-0
-    # ghost for a bone that no longer exists (finding 0047).
-    plan = _pivot_plan_for(arm.data)
-    renumber = plan.old_to_new if (plan is not None and plan.renumbered) else None
+    # ghost for a bone that no longer exists (finding 0047).  (``plan``/``renumber`` computed above.)
     reordered = []
     for i in range(live_geo.vertex_count):
         ref = (sb.reference_bone(framed, i, bone_index)

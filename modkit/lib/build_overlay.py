@@ -18,9 +18,12 @@
 # companion (`worldbuilder_mod`, all-deferred, \x02 -> `worldbuilder_2.manifest`), plus the THREE `.version`
 # redirect files (`data\static.version`, `data\static_l.version`, `data\worldbuilder.version`, each = b"_mod\n").
 #
-# usage: build_overlay.py <base_prefix> <asset1.asset[,asset2.asset,...] | NONE> <base_ref_name> <out_dir> <out_stem>
+# usage: build_overlay.py <base_prefix> <asset1.asset[,asset2.asset,...] | NONE> <base_ref_name> <out_dir> <out_stem> [hdr3]
 #   <base_prefix> resolves <base_prefix>.{manifest,bin,relo,imp} (may be RefPack-compressed).
 #   NONE  -> an all-deferred shell (for the low-LOD twin / worldbuilder companion).
+#   [hdr3] -> optional override for hdr[3] (TotalInstanceDataSize), stamped BEFORE the checksum so it stays
+#            valid; finding 0017 requires the low-LOD twin's hdr[3] to equal the high-LOD stream's, not the
+#            all-deferred 0. Omit (or the default) keeps the computed sum of our own instance data.
 import os, sys, struct
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import refpack, retag_checksum
@@ -34,7 +37,9 @@ def _load(p):
 
 
 def main():
-    base_prefix, assets_arg, base_ref_name, out_dir, out_stem = sys.argv[1:6]
+    argv = sys.argv[1:]
+    base_prefix, assets_arg, base_ref_name, out_dir, out_stem = argv[:5]
+    hdr3_override = int(argv[5], 0) if len(argv) >= 6 else None
     man = bytearray(_load(base_prefix + ".manifest"))
     binf = _load(base_prefix + ".bin"); relof = _load(base_prefix + ".relo"); impf = _load(base_prefix + ".imp")
     hdr = list(struct.unpack_from("<11I", man, 4)); ac = hdr[2]
@@ -81,7 +86,7 @@ def main():
     assert len(namebufs) == ansz + snsz, (len(namebufs), ansz + snsz)
     new_refman = b"\x02" + base_ref_name.encode("ascii") + b"\x00"   # ONLY the \x02 base-ref (strip \x01 records)
 
-    hdr[3] = sum(e[8] for e in E)                                    # TotalInstanceDataSize = OUR own data
+    hdr[3] = hdr3_override if hdr3_override is not None else sum(e[8] for e in E)  # TotalInstanceDataSize (0017: twin = high-LOD's)
     # hdr[4..6] (max chunk sizes): KEEP the base's values (do NOT recompute) — the load-buffer sizing fix.
     hdr[8] = len(new_refman)
 

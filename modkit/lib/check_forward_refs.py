@@ -14,6 +14,7 @@
 # Classification (honest — only two cases are empirically settled):
 #   BENIGN  : target is a Texture/OnDemandTexture        (EA ships forward ones; verified harmless)
 #   FATAL   : WeaponTemplate -> GameObject or WeaponTemplate (ProjectileNugget projectile/warhead) -> silent no-launch
+#           : LogicCommandSet -> LogicCommand, LogicCommand -> GameObject (build menu) -> CRASH at match start
 #   SUSPECT : any other forward edge                      (not tested; flagged for investigation, not asserted fatal)
 #
 # usage: check_forward_refs.py <manifest-or-prefix>        (exit 1 if any FATAL forward edge is found)
@@ -93,6 +94,28 @@ def classify(src_type, tgt_type):
         return "BENIGN"
     if src_type == "WeaponTemplate" and tgt_type in ("GameObject", "WeaponTemplate"):
         return "FATAL"
+    # Build-menu binding (settled 2026-12-16, the first from-scratch buildable unit): a LogicCommandSet binds
+    # its LogicCommand entries, and a UNIT_BUILD LogicCommand binds its <Object> GameObject, EAGERLY when the
+    # command set / build menu is constructed at match start. A forward target binds to null and the engine
+    # CRASHES building the menu (NOT the projectile case's silent no-launch). EA ships these backward
+    # (topological), so flagging forward ones is safe — no false positives on shipped data.
+    if src_type == "LogicCommandSet" and tgt_type == "LogicCommand":
+        return "FATAL"
+    if src_type == "LogicCommand" and tgt_type == "GameObject":
+        return "FATAL"
+    # Render binding (2026-12-17, the first NEW unit with a NEW model inserted into the gameplay stream):
+    # a GameObject's Draw binds its <Model> W3DContainer, and a W3DContainer binds its Hierarchy +
+    # Mesh/CollisionBox sub-objects, EAGERLY when the drawable is constructed. A forward target binds to
+    # null and the model renders INVISIBLE — the logical object still works (selectable, moves, named),
+    # the silent-null case (0011), NOT a crash. This bites precisely when 0052's auto-order drags the
+    # GameObject up to precede its build LogicCommand, pushing it ahead of its own (appended-insert) model.
+    # EA ships these backward (render assets precede referrers), so flagging forward ones is safe — and in
+    # the gameplay stream a shipped GameObject's model lives in the render stream (cross-stream, not an
+    # in-manifest edge), so only a mod's own inserted model graph is ever flagged.
+    if src_type == "GameObject" and tgt_type == "W3DContainer":
+        return "FATAL"
+    if src_type == "W3DContainer" and tgt_type in ("W3DMesh", "W3DHierarchy", "W3DCollisionBox"):
+        return "FATAL"
     return "SUSPECT"
 
 
@@ -102,6 +125,17 @@ def scan(path):
     and the auto-fixer (reorder_stream) so classification + graph-walk live in ONE place (invariant 3)."""
     d, ent, names, arbuf_off = load(path)
     pos = {(e[0], e[1]): i for i, e in enumerate(ent)}
+    # Some references store a BASE asset type, not the concrete type the target entry is stored under — a
+    # GameObject's <Model> points at the render base type 0xb22f87c9, while the W3DContainer entry is stored
+    # under the W3DContainer id — so the exact (type, instance) match misses. Fall back to the instance id,
+    # which IS the concrete asset's id, but ONLY when it resolves to a single entry (an ambiguous id is left
+    # unresolved, never guessed). Classification always uses the TARGET's concrete stored type. Without this
+    # the GameObject->model edge is invisible to the orderer, so a new unit's model lands after the GameObject
+    # and binds to null -> the unit works but renders INVISIBLE (2026-12-17). Shipped gameplay-stream objects
+    # point at models in the render stream (no in-stream entry), so only a mod's own inserted model resolves.
+    by_iid = {}
+    for i, e in enumerate(ent):
+        by_iid.setdefault(e[1], []).append(i)
     buckets = {"FATAL": [], "SUSPECT": [], "BENIGN": []}
     total_refs = 0
     for i, (tid, iid, arOff, arCnt) in enumerate(ent):
@@ -110,10 +144,46 @@ def scan(path):
             rt, ri = struct.unpack_from("<2I", d, arbuf_off + arOff + k * 8)
             total_refs += 1
             j = pos.get((rt, ri))
+            if j is None:
+                cand = by_iid.get(ri)
+                j = cand[0] if cand and len(cand) == 1 else None
             if j is not None and j > i:
-                v = classify(st, tname(rt))
-                buckets[v].append((i, names[i], st, j, names[j], tname(rt)))
+                tt = tname(ent[j][0])   # the target's concrete stored type (not the ref's base type)
+                v = classify(st, tt)
+                buckets[v].append((i, names[i], st, j, names[j], tt))
     return buckets, total_refs, len(ent)
+
+
+def weak_refs(path):
+    """References the compiler could not bind to a CONCRETE type, so stored under a BASE/abstract type id
+    that no entry carries. The engine resolves a reference by exact (TypeId, InstanceId); a base-typed ref
+    never matches its target's concrete entry, so the target loads but its referrer never finds it — a new
+    unit's <Model> stored under the render base type 0xb22f87c9 (not the W3DContainer type 0xf0f08712) leaves
+    the GameObject working for logic yet rendering INVISIBLE (finding 0054, 2026-12-17). Shipped/SDK-compiled
+    objects are always concrete (compiled in a complete context where the target was known); only a mod's own
+    OVERLAY-compiled insert, whose target wasn't in the base manifests at compile time, carries a weak ref.
+
+    Returns [(src_idx, ref_k, byte_off, old_type, concrete_type, tgt_idx)] for every ref whose (type, id)
+    matches no entry but whose INSTANCE id uniquely matches one in-stream entry — the caller retypes it to
+    that entry's concrete type. A ref whose id matches no entry (genuine cross-stream, e.g. a gameplay object
+    pointing at a model in the render stream) or matches several (ambiguous — never guessed) is left alone.
+    byte_off is the file offset of the ref's 4-byte type field in the manifest (load() reads the whole file)."""
+    d, ent, names, arbuf_off = load(path)
+    pos = {(e[0], e[1]): i for i, e in enumerate(ent)}
+    by_iid = {}
+    for i, e in enumerate(ent):
+        by_iid.setdefault(e[1], []).append(i)
+    out = []
+    for i, (tid, iid, arOff, arCnt) in enumerate(ent):
+        for k in range(arCnt):
+            boff = arbuf_off + arOff + k * 8
+            rt, ri = struct.unpack_from("<2I", d, boff)
+            if (rt, ri) in pos:
+                continue                        # already concrete / resolvable — leave it
+            cand = by_iid.get(ri)
+            if cand and len(cand) == 1 and ent[cand[0]][0] != rt:
+                out.append((i, k, boff, rt, ent[cand[0]][0], cand[0]))
+    return out
 
 
 def main():
