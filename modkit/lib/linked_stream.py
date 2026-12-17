@@ -29,6 +29,33 @@ def _rd(p):
         return f.read()
 
 
+def manifest_entries(manifest_path):
+    """Parse a v5 linked MANIFEST alone (no bin/relo/imp) into per-asset dicts — the cheap reader for
+    diff / overlay discovery (loading a 2 GB `.bin` just to list entries would be wasteful). Returns
+    [{'tid','iid','th','ih','name','inst','relo','imp'}], ids masked to uint32, name = the qualified
+    AssetName or None. Same byte layout as `Stream.load`; this is its manifest-only projection, so the
+    format knowledge lives in ONE place (invariant 3). `inst` (InstanceDataSize) > 0 marks a record the
+    overlay carries REAL data for — i.e. a change — vs a zero-size entry deferred to the base chain."""
+    man = _rd(manifest_path)
+    hdr = struct.unpack_from("<11I", man, 4)
+    ac = hdr[2]
+    aro = _EO + ac * _ES
+    arsz, rmsz = hdr[7], hdr[8]
+    name_base = aro + arsz + rmsz                        # AssetNameBuf starts after refs + refManNames
+    out = []
+    for i in range(ac):
+        e = struct.unpack_from("<11i", man, _EO + i * _ES)
+        noff = e[6]                                      # NameOffset into AssetNameBuf (-1 => none)
+        name = None
+        if noff >= 0:
+            p = name_base + noff
+            name = man[p:man.index(b"\x00", p)].decode("latin1", "replace")
+        out.append({"tid": e[0] & 0xffffffff, "iid": e[1] & 0xffffffff,
+                    "th": e[2] & 0xffffffff, "ih": e[3] & 0xffffffff,
+                    "name": name, "inst": e[8], "relo": e[9], "imp": e[10]})
+    return out
+
+
 class LinkedStream:
     """A loaded linked stream, mutated by replace()/insert() and serialized by save(). Fields are kept as
     parallel per-entry lists (chunks + ref bytes), exactly the representation splice/insert sliced into."""

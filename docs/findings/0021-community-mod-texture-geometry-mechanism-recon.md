@@ -4,6 +4,13 @@
 [verification-blind-spots](../design/verification-blind-spots.md) §4 and
 [community-mods-as-frontier-reference](../design/community-mods-as-frontier-reference.md))
 
+> **⚠ FLAG (2026-12-17):** the **deployed R25n 4K addon** (installed to a retail Steam/Proton game, read-only
+> inspection) is a **`static_mod` overlay** — `Static_mod.bin` ~2.0 GB + `Static.version=_mod` + replaced `.fxo`
+> shaders — **not** the loose-DDS "Mod 3" route characterized below. 0021's loose-DDS note stands for what it
+> inspected in quarantine; the shipping R25n generation uses the overlay route (which *works* on retail 1.3 — 0030).
+> Deployed-state details + the resulting overlay-class mutual-exclusivity are in
+> [0056](0056-community-and-openwrath-mods-coexist-in-one-skudef-add-config-chain-on-steam.md) (UPDATE section).
+
 > **Mechanism only — no mod content.** Three community mods were acquired into a quarantine dir **outside** the repo
 > and byte-*inspected* for their **loading/format mechanism**. Nothing of theirs is copied, committed, or reproduced
 > here (no asset bytes, pixels, or verbatim files). A community mod is **not** ground truth; it is an
