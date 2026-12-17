@@ -2445,6 +2445,163 @@ def _xdg_cache_dir() -> Path:
     return base / "openwrath"
 
 
+def _resolve_build_overlay(cfg, stream, work, exclude_dirs, args):
+    """Decide the TOP overlay `build-local` assembles ONTO so the result MERGES with whatever overlay the
+    engine actually loads (finding 0056 UPDATE; docs/design/multi-mod-merger.md). DEFAULT = the LIVE
+    first-in-chain overlay — which may be a LOOSE community overlay (the 4K addon) that the big-only
+    `_install_overlay_stream` can't see. `--onto <dir|big>` forces one; `--no-merge` keeps the legacy
+    largest-big pick. Returns a descriptor:
+      {'label', 'extract'(fn(chain) -> places <stream>.{ext} there), 'manifest'(Path: the overlay's OWN
+       manifest, cheaply materialized for conflict-diff), 'ver_bytes'(bytes|None), 'is_community'(bool),
+       'key_path'(str: the REAL source to stat for the cache key — stable across runs)}.
+    Read-only on all EA/community bytes (invariant 1)."""
+    import shutil
+    _sys = __import__("sys"); _sys.path.insert(0, str(LIB))
+    import skudef_chain, bigextract
+
+    def _ver_from_dir(d):
+        fam = stream[:-len(_VERSION_POSTFIX)] if stream.endswith(_VERSION_POSTFIX) else stream
+        vf = skudef_chain._ci_find(Path(d), f"{fam}.version")
+        return vf.read_bytes() if vf else b"_mod\n"
+
+    def from_loose(data_dir, label, is_comm):
+        files = {ext: skudef_chain._ci_find(Path(data_dir), f"{stream}.{ext}") for ext in _STREAM_EXTS}
+        if any(files[ext] is None for ext in _STREAM_EXTS):
+            return None
+        man = work / "overlay.manifest"
+        shutil.copyfile(files["manifest"], man)
+
+        def extract(chain):
+            for ext in _STREAM_EXTS:
+                shutil.copyfile(files[ext], Path(chain) / f"{stream}.{ext}")
+        return {"label": label, "extract": extract, "manifest": man, "is_community": is_comm,
+                "ver_bytes": _ver_from_dir(data_dir), "key_path": str(files["manifest"].resolve())}
+
+    def from_big(big, arch_by_ext, ver_bytes, label, is_comm):
+        bigextract.extract(str(big), arch_by_ext["manifest"], str(work))
+        got = work / Path(arch_by_ext["manifest"].replace("\\", "/")).name
+        man = work / "overlay.manifest"
+        if got.resolve() != man.resolve():
+            shutil.move(str(got), str(man))
+
+        def extract(chain):
+            for ext in _STREAM_EXTS:
+                arc = arch_by_ext[ext]
+                bigextract.extract(str(big), arc, str(chain))
+                g = Path(chain) / Path(arc.replace("\\", "/")).name
+                norm = Path(chain) / f"{stream}.{ext}"
+                if g.resolve() != norm.resolve():
+                    g.rename(norm)
+        return {"label": label, "extract": extract, "manifest": man, "is_community": is_comm,
+                "ver_bytes": ver_bytes, "key_path": str(Path(big).resolve())}
+
+    # --onto <path> — explicit base (a loose overlay dir or a .big)
+    onto = getattr(args, "onto", None)
+    if onto:
+        p = Path(onto).expanduser()
+        if p.is_dir():
+            d = p / "data" if (p / "data").is_dir() else p
+            r = from_loose(d, f"--onto {p.name}", True)
+            if not r:
+                sys.exit(f"error: --onto {p}: no complete '{stream}' overlay there (data/{stream}.manifest/bin/relo/imp).")
+            return r
+        if p.is_file():
+            sc = _scan_big(p)
+            if not sc or not all(f"{stream}.{ext}" in sc["archived"] for ext in _STREAM_EXTS):
+                sys.exit(f"error: --onto {p}: that big has no complete '{stream}' overlay.")
+            return from_big(p, {ext: sc["archived"][f"{stream}.{ext}"] for ext in _STREAM_EXTS},
+                            sc["versions"].get(stream[:-len(_VERSION_POSTFIX)]) or b"_mod\n", f"--onto {p.name}", True)
+        sys.exit(f"error: --onto {p}: not found.")
+
+    legacy_big, legacy_arch, _va, legacy_ver = _install_overlay_stream(cfg, stream)
+    if getattr(args, "no_merge", False):
+        return from_big(legacy_big, legacy_arch, legacy_ver, legacy_big.name, False)
+
+    # default: the LIVE first-in-chain overlay (may be a loose community overlay the big scan misses)
+    sk = cfg.get("install_skudef")
+    if not sk and cfg.get("game_install"):
+        f = find_install_skudef(Path(cfg["game_install"]))
+        sk = str(f) if f else None
+    live = (skudef_chain.resolve_live_overlay(sk, stream, cfg.get("mods_dir"), exclude_dirs=exclude_dirs)
+            if sk else None)
+    if live and live["kind"] == "search":
+        r = from_loose(live["data_dir"], f"{Path(live['source']).name} (community overlay — loose)", True)
+        if r:
+            return r
+    if live and live["kind"] == "big" and Path(live["big"]).resolve() != legacy_big.resolve():
+        return from_big(Path(live["big"]), {ext: live["archived"][f"{stream}.{ext}"] for ext in _STREAM_EXTS},
+                        b"_mod\n", f"{Path(live['source']).name} (live overlay)", True)
+    # the live overlay IS the legacy big (or none resolved) — legacy behavior, nothing to merge
+    return from_big(legacy_big, legacy_arch, legacy_ver, legacy_big.name, False)
+
+
+def _read_merge_plan(path: Path) -> set:
+    """A merge plan lists records the COMMUNITY OVERLAY should win (keep its version; drop your edit). Each
+    non-comment line is a qualified name (`GameObject:NODScorpion`) or `tid:iid` in hex. Returns the token
+    set (empty if no file). Default (not listed) = YOUR mod wins."""
+    toks = set()
+    if path and path.exists():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.split("#", 1)[0].strip()
+            if s:
+                toks.add(s.lower())
+    return toks
+
+
+def _conflict_tokens(tid, iid, name):
+    """The tokens by which a record may be named in a merge plan (its qualified name + its tid:iid hex)."""
+    t = {f"{tid:08x}:{iid:08x}", f"0x{tid:08x}:0x{iid:08x}"}
+    if name:
+        t.add(name.lower())
+    return t
+
+
+def _resolve_conflicts(to_splice, replace, overlay_manifest, overlay_label, plan_path, proj):
+    """Per-RECORD merge-conflict resolution (docs/design/multi-mod-merger.md). A conflict = a record YOUR mod
+    REPLACES that the community overlay ALSO changes. Default: your mod wins (stays spliced). A merge plan can
+    flip chosen records to the overlay (dropped from the splice, so the overlay's version survives). Reports
+    all conflicts; writes a template plan when there are conflicts and none exists yet. Returns the filtered
+    `replace` list (overlay-wins records removed)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("overlay_diff", str(LIB / "overlay_diff.py"))
+    od = importlib.util.module_from_spec(spec); spec.loader.exec_module(od)
+    overlay_changed = od.changed_set(str(overlay_manifest))         # {(tid,iid): meta}
+    conflicts = []
+    for (t, i, af, mf) in replace:
+        if (t, i) in overlay_changed:
+            nm = overlay_changed[(t, i)].get("name")
+            conflicts.append((t, i, nm))
+    if not conflicts:
+        return replace
+    plan = _read_merge_plan(plan_path)
+    kept, deferred = [], []
+    overlay_wins = set()
+    for (t, i, nm) in conflicts:
+        if _conflict_tokens(t, i, nm) & plan:
+            overlay_wins.add((t, i))
+            deferred.append(nm or f"{t:08x}:{i:08x}")
+        else:
+            kept.append(nm or f"{t:08x}:{i:08x}")
+    print(f"  ⚠ {len(conflicts)} conflict(s): records your mod edits that '{overlay_label}' also changes.")
+    print(f"    default = YOUR mod wins ({len(kept)}); overlay wins per merge-plan ({len(deferred)}).")
+    for nm in kept[:12]:
+        print(f"      you win:     {nm}")
+    for nm in deferred[:12]:
+        print(f"      overlay wins: {nm}")
+    if not plan and not plan_path.exists():
+        tmpl = [f"# Merge plan for this mod — records BOTH your mod and '{overlay_label}' change.",
+                "# By default YOUR mod wins each (spliced on top). To let the COMMUNITY OVERLAY keep its",
+                "# version instead (drop your edit for that record), UNCOMMENT its line below, then rebuild.",
+                "# A line is a qualified name (Type:Instance) or tid:iid in hex.", ""]
+        for (t, i, nm) in conflicts:
+            tmpl.append(f"# {nm or f'{t:08x}:{i:08x}'}")
+        plan_path.write_text("\n".join(tmpl) + "\n", encoding="utf-8")
+        print(f"    wrote a merge-plan template: {plan_path}  (edit + rebuild to change winners)")
+    if overlay_wins:
+        return [(t, i, af, mf) for (t, i, af, mf) in replace if (t, i) not in overlay_wins]
+    return replace
+
+
 def _complete_stream_key(stream: str, bigs: list) -> str:
     """Identity of an assembled COMPLETE stream. It is a pure function of the stream name, the base/patch
     bigs it fills from (all READ-ONLY EA), and the assembler — so the cache self-invalidates when the game
@@ -2545,17 +2702,21 @@ def cmd_mod_build_local(args) -> int:
                 if got.resolve() != norm.resolve():
                     got.rename(norm)
 
-        big, archived, ver_arch, ver_bytes = _install_overlay_stream(cfg, stream)
-        print(f"  patch overlay: {big.name}")
-        # DEBUG (step 5): base-chain assembly — the overlay big + the archived stream names it provides.
-        dlog(f"[debug] patch overlay big: {big}")
-        dlog("[debug]   archived stream names: "
-             + ", ".join(f"{ext}={archived[ext]}" for ext in _STREAM_EXTS if ext in archived))
-        dlog(f"[debug]   version redirect: {ver_arch} = {_version_postfix(ver_bytes)!r}")
+        # The TOP overlay to assemble onto: by default the LIVE first-in-chain overlay the engine actually
+        # loads — which may be a LOOSE community overlay (the 4K addon) the big-only scan misses. Building onto
+        # it MERGES: the result carries that overlay's content + your edits, so BOTH load (finding 0056 UPDATE;
+        # docs/design/multi-mod-merger.md). `--no-merge` keeps the legacy largest-big pick; `--onto` forces one.
+        exclude = [Path(cfg["mods_dir"]) / name] if cfg.get("mods_dir") else []
+        ov = _resolve_build_overlay(cfg, stream, work, exclude, args)
+        ver_bytes = ov["ver_bytes"]
+        print(f"  overlay base: {ov['label']}")
+        if ov["is_community"]:
+            print(f"    MERGE mode: splicing your edits ONTO this overlay so both it and your mod load.")
+        dlog(f"[debug] overlay base: {ov['label']} (community={ov['is_community']}, key_path={ov['key_path']})")
         # Locate the base-chain bigs up front (cheap) so the complete-stream cache can be keyed on them.
         chain_bigs = [(cs, *_install_overlay_stream(cfg, cs)[:2]) for cs in _STATIC_CHAIN]
         no_cache = bool(os.environ.get("OPENWRATH_NO_STREAM_CACHE")) or getattr(args, "no_stream_cache", False)
-        key = "" if no_cache else _complete_stream_key(stream, [big] + [cb for _, cb, _ in chain_bigs])
+        key = "" if no_cache else _complete_stream_key(stream, [ov["key_path"]] + [cb for _, cb, _ in chain_bigs])
         cache_dir = _xdg_cache_dir() / "complete-stream" / f"{stream}-{key}" if key else None
         # The COMPLETE stream (patch overlay + base chain, NO user edits) is identical across rebuilds, so the
         # ~24 s assembly is cached + reused. The splice reads `comp` and never mutates it, so a hit points
@@ -2566,7 +2727,7 @@ def cmd_mod_build_local(args) -> int:
             dlog(f"[debug] complete-stream cache hit: {cache_dir}")
             comp = cache_dir
         else:
-            _extract_stream(big, archived, stream)                   # -> chain/static_mod.*
+            ov["extract"](chain)                                     # -> chain/static_mod.* (loose copy or big-extract)
             chain_prefixes = []
             for cs, cbig, carch in chain_bigs:
                 print(f"  chain: {cbig.name} ({cs})")
@@ -2590,6 +2751,12 @@ def cmd_mod_build_local(args) -> int:
         replace = [(t, i, af, mf) for (t, i, af, mf) in to_splice if i in stream_iids]
         insert = [(t, i, af, mf) for (t, i, af, mf) in to_splice if i not in stream_iids]
         print(f"  {len(replace)} replaced, {len(insert)} new (inserted)")
+        # 3b. MERGE conflict resolution (docs/design/multi-mod-merger.md): when assembling onto a community
+        #     overlay, a record your mod REPLACES that the overlay ALSO changes is a conflict. Default: your mod
+        #     wins; a merge plan (--merge-plan / <proj>/merge-plan.txt) can defer chosen records to the overlay.
+        if ov["is_community"]:
+            plan_path = Path(args.merge_plan).expanduser() if getattr(args, "merge_plan", None) else (proj / "merge-plan.txt")
+            replace = _resolve_conflicts(to_splice, replace, ov["manifest"], ov["label"], plan_path, proj)
         # DEBUG (step 5): the REPLACE/INSERT split, per id, so a mis-split is visible.
         if _DEBUG:
             for t, i, af, _mf in replace:
@@ -2677,7 +2844,7 @@ def cmd_mod_build_local(args) -> int:
         # 6. the mod's own SkuDef (add-big each big) + a LOCAL-ONLY readme (loud about EA-derived / do-not-share).
         sku_lines = [f"add-big {name}.big"] + ([f"add-big {strings_big.name}"] if strings_big else [])
         (outdir / f"{name}.skudef").write_text("\n".join(sku_lines) + "\n", encoding="utf-8")
-        _write_local_readme(outdir, name, cfg, stream, big.name)
+        _write_local_readme(outdir, name, cfg, stream, ov["label"])
 
         # 7. optional: install into Mods/ (owned folder; never touches EA files).
         installed = None
@@ -7470,6 +7637,15 @@ def main() -> int:
     bl.add_argument("--no-stream-cache", dest="no_stream_cache", action="store_true",
                     help="force a fresh complete-stream assembly instead of reusing the cached one "
                          "(the cache is keyed on the read-only base/patch bigs; also OPENWRATH_NO_STREAM_CACHE)")
+    bl.add_argument("--no-merge", dest="no_merge", action="store_true",
+                    help="do NOT merge onto the live community overlay; assemble onto the legacy base/patch "
+                         "overlay only (the pre-merger behavior)")
+    bl.add_argument("--onto", dest="onto",
+                    help="force the overlay to merge onto: a loose overlay dir (containing data/<stream>.*) "
+                         "or a .big — e.g. the 4K addon's 4KMod/4KTextureMod")
+    bl.add_argument("--merge-plan", dest="merge_plan",
+                    help="path to a merge plan listing records the community overlay should win "
+                         "(default: <project>/merge-plan.txt; a template is written when conflicts are found)")
     bl.add_argument("--adopt-schema", dest="adopt_schema", action="store_true",
                     help="INSERT a new asset of a drifted type by adopting the overlay's schema hash "
                          "(verify in-game). Without this, drift aborts the build.")
