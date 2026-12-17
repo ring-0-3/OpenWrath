@@ -1288,6 +1288,124 @@ def cmd_mod_add(args) -> int:
     return 0
 
 
+# --- mod source version control (thin git wrapper; SOURCE only — invariant 1 / zero-EA) --------------
+
+_MOD_GITIGNORE = """\
+# OpenWrath mod project — version the SOURCE, never derived or EA/BYO bytes (invariant 1, zero-EA).
+# Built overlays/bigs are reproducible from src/ + mod.toml; rebuild instead of storing giant binaries.
+dist/
+dist-local/
+build/
+*.big
+*.manifest
+*.bin
+*.relo
+*.imp
+*.version
+*.cdata
+*.fxo
+*.dds
+"""
+
+
+def _resolve_project_arg(arg: str):
+    """A mod project by PATH or by bare NAME (resolved under projects_dir) — so `mod snapshot nod-strider`
+    works from anywhere, like the path form the other commands take. Returns a resolved Path (may not exist;
+    the caller gives the clear error)."""
+    p = Path(arg)
+    if (p / "mod.toml").exists():
+        return p.resolve()
+    try:
+        cand = projects_dir(read_config()) / arg
+        if (cand / "mod.toml").exists():
+            return cand.resolve()
+    except SystemExit:
+        pass
+    return p.resolve()
+
+
+def _mod_git(proj: Path, *args):
+    """Run git in a mod project with a NEUTRAL identity (never the user's — keeps their email out of every
+    commit) and no signing. Returns the CompletedProcess (never raises on non-zero)."""
+    import subprocess
+    return subprocess.run(
+        ["git", "-C", str(proj), "-c", "user.name=OpenWrath", "-c", "user.email=openwrath@localhost",
+         "-c", "commit.gpgsign=false", *args],
+        capture_output=True, text=True)
+
+
+def _mod_git_ready(proj: Path) -> bool:
+    return (proj / ".git").is_dir() or _mod_git(proj, "rev-parse", "--git-dir").returncode == 0
+
+
+def cmd_mod_snapshot(args) -> int:
+    """Save a version snapshot of a mod project's SOURCE with git (git-init on first use; writes a .gitignore
+    excluding built/EA bytes). Revert later with `mod restore`. SOURCE-only — a built big or any EA/BYO bytes
+    are git-ignored and never committed (zero-EA)."""
+    proj = _resolve_project_arg(args.project)
+    if not (proj / "mod.toml").exists():
+        sys.exit(f"error: {proj} is not a mod project (no mod.toml). Create one with `openwrath mod new`.")
+    if _mod_git(proj, "--version").returncode != 0:
+        sys.exit("error: git is not available (mod version control needs git on PATH).")
+    first = not _mod_git_ready(proj)
+    if first:
+        r = _mod_git(proj, "init", "-q")
+        if r.returncode != 0:
+            sys.exit(f"error: git init failed:\n{r.stderr}")
+    gi = proj / ".gitignore"
+    if not gi.exists():
+        gi.write_text(_MOD_GITIGNORE)
+    _mod_git(proj, "add", "-A")
+    if not first and _mod_git(proj, "diff", "--cached", "--quiet").returncode == 0:
+        print("no changes since the last snapshot — nothing to save.")
+        return 0
+    msg = args.message or ("initial snapshot" if first else "snapshot")
+    r = _mod_git(proj, "commit", "-q", "-m", msg)
+    if r.returncode != 0:
+        sys.exit(f"error: snapshot (git commit) failed:\n{r.stdout}{r.stderr}")
+    h = _mod_git(proj, "rev-parse", "--short", "HEAD").stdout.strip()
+    print(f"snapshot saved: {h}  {msg}")
+    print(f"  history:  openwrath mod history {args.project}")
+    print(f"  restore:  openwrath mod restore {args.project} {h}")
+    return 0
+
+
+def cmd_mod_history(args) -> int:
+    """List a mod project's version snapshots (git history), newest first."""
+    proj = _resolve_project_arg(args.project)
+    if not _mod_git_ready(proj):
+        sys.exit(f"error: no snapshots yet for {proj.name}. Save one: `openwrath mod snapshot {args.project}`.")
+    r = _mod_git(proj, "log", f"--max-count={args.limit}", "--date=short",
+                 "--pretty=format:%h  %ad  %s")
+    out = r.stdout.strip()
+    print(out if out else "(no snapshots yet)")
+    return 0
+
+
+def cmd_mod_restore(args) -> int:
+    """Revert a mod project's SOURCE to an earlier snapshot. The current state is auto-snapshotted first, so a
+    restore is itself reversible (you can always `mod history` + `mod restore` forward again)."""
+    proj = _resolve_project_arg(args.project)
+    if not _mod_git_ready(proj):
+        sys.exit(f"error: no snapshots for {proj.name} (nothing to restore to). `openwrath mod snapshot` first.")
+    if _mod_git(proj, "rev-parse", "--verify", f"{args.ref}^{{commit}}").returncode != 0:
+        sys.exit(f"error: no snapshot '{args.ref}' in {proj.name}. See `openwrath mod history {args.project}`.")
+    _mod_git(proj, "add", "-A")                     # safety net: save current state so the restore can be undone
+    if _mod_git(proj, "diff", "--cached", "--quiet").returncode != 0:
+        _mod_git(proj, "commit", "-q", "-m", f"auto-snapshot before restore to {args.ref}")
+        print("  (saved current state as a snapshot first — this restore is reversible)")
+    # Make the worktree+index match the snapshot's tree exactly (including files added since then).
+    r = _mod_git(proj, "read-tree", "-u", "--reset", args.ref)
+    if r.returncode != 0:                            # extremely old git: best-effort path restore
+        r = _mod_git(proj, "checkout", args.ref, "--", ".")
+    if r.returncode != 0:
+        sys.exit(f"error: restore failed:\n{r.stdout}{r.stderr}")
+    h = _mod_git(proj, "rev-parse", "--short", args.ref).stdout.strip()
+    print(f"restored {proj.name} source to snapshot {h}.")
+    print(f"  rebuild to apply in-game:  openwrath mod build-local {args.project} --install")
+    return 0
+
+
 def _insert_drift_guard(insert: list, stream_manifest: Path, adopt_schema: bool) -> dict:
     """The finding-0010 schema-drift guard, shared by `mod bake` and `mod build-local` so the policy
     (and the manifest-format knowledge it rests on) lives in ONE place.
@@ -7314,6 +7432,20 @@ def main() -> int:
     ad.add_argument("--type", help="restrict to an asset type (disambiguates a shared name)")
     ad.add_argument("--force", action="store_true", help="overwrite an existing override file")
     ad.set_defaults(func=cmd_mod_add)
+    snap = mod.add_parser("snapshot", parents=[common],
+                          help="save a git version snapshot of this mod's SOURCE (revert later with restore)")
+    snap.add_argument("project", help="mod project path or bare name (resolved under projects_dir)")
+    snap.add_argument("-m", "--message", help="snapshot message (default: 'snapshot')")
+    snap.set_defaults(func=cmd_mod_snapshot)
+    hist = mod.add_parser("history", parents=[common], help="list a mod's version snapshots (newest first)")
+    hist.add_argument("project", help="mod project path or bare name")
+    hist.add_argument("--limit", type=int, default=30, help="how many snapshots to show (default 30)")
+    hist.set_defaults(func=cmd_mod_history)
+    rst = mod.add_parser("restore", parents=[common],
+                         help="revert a mod's SOURCE to an earlier snapshot (auto-snapshots current first)")
+    rst.add_argument("project", help="mod project path or bare name")
+    rst.add_argument("ref", help="snapshot id from `mod history` (e.g. a short hash)")
+    rst.set_defaults(func=cmd_mod_restore)
     pk = mod.add_parser("package", parents=[common],
                         help="produce a self-contained, shareable mod (own big + SkuDef) for Mods/")
     pk.add_argument("project", help="path to the mod project dir (contains mod.toml)")
