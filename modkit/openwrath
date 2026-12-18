@@ -2649,6 +2649,47 @@ def _save_complete_cache(comp: Path, cache_dir: Path, stream: str) -> None:
         vlog(f"  complete-stream cache: save skipped ({e})")
 
 
+def _overlay_is_sparse(manifest_path) -> bool:
+    """True iff this overlay DEFERS any entry (an InstanceDataSize-0 stub that resolves to the base chain) — i.e.
+    it is a sparse differential, not a complete stream. A community overlay like the 4K addon is sparse: filling
+    its ~17k deferred entries (assemble_complete_stream) crosses the 2 GiB boundary and crashes at startup, so we
+    splice onto it sparse instead (finding 0057). Decidable from the manifest alone (entry field 8 == 0)."""
+    import struct
+    b = Path(manifest_path).read_bytes()
+    n = struct.unpack_from("<11I", b, 4)[2]
+    return any(struct.unpack_from("<i", b, MANIFEST_V5_HDR + i * MANIFEST_ENTRY + 32)[0] == 0 for i in range(n))
+
+
+def _keep_base_maxchunk(manifest_path, base_manifest_path) -> tuple:
+    """Finding 0017/0057: a sparse overlay's max-chunk header (hdr[4..6] = Max{Binary,Relocation,Imports}ChunkSize)
+    must be >= the base's. The engine sizes its load buffers for the ASSEMBLED stream (base deferred chunks
+    included), but save() recomputes them from only the chunks physically present — an understated
+    MaxRelocationChunkSize crashes at the END of load (loads fully, dies before the splash). Patch each to
+    max(ours, base). These fields are NOT part of the StreamChecksum, so this needs no retag. Returns
+    (before, after) triples."""
+    import struct
+    b = bytearray(Path(manifest_path).read_bytes()); h = list(struct.unpack_from("<11I", b, 4))
+    ob = struct.unpack_from("<11I", Path(base_manifest_path).read_bytes()[:48], 4)
+    before = (h[4], h[5], h[6])
+    for i in (4, 5, 6):
+        h[i] = max(h[i], ob[i])
+    struct.pack_into("<11I", b, 4, *[x & 0xffffffff for x in h])
+    Path(manifest_path).write_bytes(bytes(b))
+    return before, (h[4], h[5], h[6])
+
+
+def _retag_stream(prefix: str) -> None:
+    """Re-stamp the StreamChecksum across manifest + .bin/.relo/.imp via retag_checksum.py (the single authority,
+    invariant 3). The sparse-merge path keeps the base overlay's checksum through the splice (save() does not
+    recompute hdr[0]), so after editing records it MUST be retagged or the engine aborts: 'Imports file is not in
+    synch with manifest!'. The complete path gets this from assemble_complete_stream; _autoorder only retags when
+    it actually reorders, so sparse (no forward-ref reorder) needs this explicitly."""
+    import subprocess
+    r = subprocess.run(["python3", str(LIB / "retag_checksum.py"), prefix], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"error: StreamChecksum retag failed:\n{r.stdout}{r.stderr}")
+
+
 def cmd_mod_build_local(args) -> int:
     """Assemble a COMPLETE, loadable static mod locally from the running patch's overlay + the user's
     edits. EA-derived (rides the patch overlay's bytes) → local-only, never shareable."""
@@ -2713,37 +2754,48 @@ def cmd_mod_build_local(args) -> int:
         if ov["is_community"]:
             print(f"    MERGE mode: splicing your edits ONTO this overlay so both it and your mod load.")
         dlog(f"[debug] overlay base: {ov['label']} (community={ov['is_community']}, key_path={ov['key_path']})")
-        # Locate the base-chain bigs up front (cheap) so the complete-stream cache can be keyed on them.
-        chain_bigs = [(cs, *_install_overlay_stream(cfg, cs)[:2]) for cs in _STATIC_CHAIN]
-        no_cache = bool(os.environ.get("OPENWRATH_NO_STREAM_CACHE")) or getattr(args, "no_stream_cache", False)
-        key = "" if no_cache else _complete_stream_key(stream, [ov["key_path"]] + [cb for _, cb, _ in chain_bigs])
-        cache_dir = _xdg_cache_dir() / "complete-stream" / f"{stream}-{key}" if key else None
-        # The COMPLETE stream (patch overlay + base chain, NO user edits) is identical across rebuilds, so the
-        # ~24 s assembly is cached + reused. The splice reads `comp` and never mutates it, so a hit points
-        # `comp` straight at the cache (zero-copy). The key self-invalidates on a patch/overlay/assembler change;
-        # OPENWRATH_NO_STREAM_CACHE / --no-stream-cache forces a fresh assembly.
-        if cache_dir is not None and _complete_cache_ready(cache_dir, stream):
-            print(f"  complete stream: CACHE HIT — reusing {cache_dir.name} (base chain unchanged)")
-            dlog(f"[debug] complete-stream cache hit: {cache_dir}")
-            comp = cache_dir
+        # SPARSE vs COMPLETE base (finding 0057). A sparse community overlay (the 4K addon) must NOT be completed:
+        # filling its ~17k deferred entries crosses the 2 GiB boundary and silently crashes at startup. Splice
+        # onto its OWN sparse stream instead — it stays loadable because deferred refs resolve to the base chain,
+        # and the loader now reads refs by refOff (commit b7588be) so the splice onto a non-manifest-ordered base
+        # is correct. A non-sparse / non-community base keeps the tested complete-assembly path unchanged.
+        sparse_merge = ov["is_community"] and _overlay_is_sparse(ov["manifest"])
+        if sparse_merge:
+            print("    SPARSE merge (0057): onto the overlay's own sparse stream — under 2 GiB, base max-chunk kept.")
+            ov["extract"](chain)                                     # -> chain/static_mod.* : our sparse base
+            comp = chain
         else:
-            ov["extract"](chain)                                     # -> chain/static_mod.* (loose copy or big-extract)
-            chain_prefixes = []
-            for cs, cbig, carch in chain_bigs:
-                print(f"  chain: {cbig.name} ({cs})")
-                dlog(f"[debug] chain big: {cbig} ({cs})")
-                _extract_stream(cbig, carch, cs)                     # -> chain/static_common*.*
-                chain_prefixes.append(str(chain / cs))
-            comp = work / "complete"
-            print("  assembling complete stream (filling deferred entries from the base chain)…")
-            r = subprocess.run(["python3", str(LIB / "assemble_complete_stream.py"), str(comp),
-                                str(chain / stream), *chain_prefixes], capture_output=True, text=True)
-            if not (comp / f"{stream}.manifest").exists():
-                sys.exit(f"error: complete-stream assembly failed:\n{r.stdout}{r.stderr}")
-            print("    " + (r.stdout.strip().replace("\n", "\n    ")))
-            if cache_dir is not None:
-                _save_complete_cache(comp, cache_dir, stream)
-                dlog(f"[debug] complete-stream cache saved: {cache_dir}")
+            # Locate the base-chain bigs up front (cheap) so the complete-stream cache can be keyed on them.
+            chain_bigs = [(cs, *_install_overlay_stream(cfg, cs)[:2]) for cs in _STATIC_CHAIN]
+            no_cache = bool(os.environ.get("OPENWRATH_NO_STREAM_CACHE")) or getattr(args, "no_stream_cache", False)
+            key = "" if no_cache else _complete_stream_key(stream, [ov["key_path"]] + [cb for _, cb, _ in chain_bigs])
+            cache_dir = _xdg_cache_dir() / "complete-stream" / f"{stream}-{key}" if key else None
+            # The COMPLETE stream (patch overlay + base chain, NO user edits) is identical across rebuilds, so the
+            # ~24 s assembly is cached + reused. The splice reads `comp` and never mutates it, so a hit points
+            # `comp` straight at the cache (zero-copy). The key self-invalidates on a patch/overlay/assembler change;
+            # OPENWRATH_NO_STREAM_CACHE / --no-stream-cache forces a fresh assembly.
+            if cache_dir is not None and _complete_cache_ready(cache_dir, stream):
+                print(f"  complete stream: CACHE HIT — reusing {cache_dir.name} (base chain unchanged)")
+                dlog(f"[debug] complete-stream cache hit: {cache_dir}")
+                comp = cache_dir
+            else:
+                ov["extract"](chain)                                 # -> chain/static_mod.* (loose copy or big-extract)
+                chain_prefixes = []
+                for cs, cbig, carch in chain_bigs:
+                    print(f"  chain: {cbig.name} ({cs})")
+                    dlog(f"[debug] chain big: {cbig} ({cs})")
+                    _extract_stream(cbig, carch, cs)                 # -> chain/static_common*.*
+                    chain_prefixes.append(str(chain / cs))
+                comp = work / "complete"
+                print("  assembling complete stream (filling deferred entries from the base chain)…")
+                r = subprocess.run(["python3", str(LIB / "assemble_complete_stream.py"), str(comp),
+                                    str(chain / stream), *chain_prefixes], capture_output=True, text=True)
+                if not (comp / f"{stream}.manifest").exists():
+                    sys.exit(f"error: complete-stream assembly failed:\n{r.stdout}{r.stderr}")
+                print("    " + (r.stdout.strip().replace("\n", "\n    ")))
+                if cache_dir is not None:
+                    _save_complete_cache(comp, cache_dir, stream)
+                    dlog(f"[debug] complete-stream cache saved: {cache_dir}")
 
         # 3. split REPLACE (id already in the complete stream — the common case) vs INSERT (new), + 0010 guard.
         stream_iids = {e["iid"] for e in parse_manifest(str(comp / f"{stream}.manifest"))}
@@ -2782,6 +2834,18 @@ def cmd_mod_build_local(args) -> int:
         #     Scoped to refs pointing at THIS build's new inserts, so EA's shipped cross-stream refs are untouched.
         _resolve_weak_render_refs(cur, stream, {i for (_t, i, _af, _mf) in insert})
 
+        # 4d. finding 0057: the sparse-merge splice kept the overlay's StreamChecksum (save() does not recompute
+        #     hdr[0]) and save() understated the max-chunk header from only the chunks physically present. Restore
+        #     the base's max-chunk (>= the assembled stream's, since the engine sizes buffers for the deferred base
+        #     chunks too — an understated MaxRelocationChunkSize is the 0017 'final crash'), then retag once. The
+        #     complete path already carries a valid checksum/header from assemble_complete_stream, so skip it there.
+        if sparse_merge:
+            bf, af = _keep_base_maxchunk(cur / f"{stream}.manifest", chain / f"{stream}.manifest")
+            if bf != af:
+                print(f"  kept base max-chunk header (0017/0057): {bf} -> {af}")
+            _retag_stream(str(cur / stream))
+            print("  retagged StreamChecksum for the sparse merge (0057)")
+
         # 5. pack the standalone LOCAL mod big with LOWERCASE archived names + `data\<family>.version`.
         #    IN-GAME FINDING (0016, control test 2026-11-24): a mod big that shadows the patch overlay with the
         #    patch's CAPITAL names (`data\Static_mod.*`, `data\Static.version`) CRASHED at launch; the same stream
@@ -2809,6 +2873,10 @@ def cmd_mod_build_local(args) -> int:
                            capture_output=True, text=True)
         if not (compdir / "static_l_mod.manifest").exists():
             sys.exit(f"error: low-LOD twin (static_l_mod) build failed:\n{r.stdout}{r.stderr}")
+        if sparse_merge:
+            # 0057: the twin defers to static_mod, so its max-chunk must match the (kept) high-LOD header, else the
+            # low-LOD family understates its relocation buffer the same way. Patch it to the kept static_mod values.
+            _keep_base_maxchunk(compdir / "static_l_mod.manifest", cur / f"{stream}.manifest")
         dlog("[debug] low-LOD twin: " + r.stdout.strip())
         wb_big, wb_arch, _wva, _wvb = _install_overlay_stream(cfg, "worldbuilder_2")
         _extract_stream(wb_big, wb_arch, "worldbuilder_2")           # -> chain/worldbuilder_2.*
@@ -2827,28 +2895,51 @@ def cmd_mod_build_local(args) -> int:
             entries.append((f"data\\{family}.version", ver_bytes))   # data\static.version = b"_mod\n"
         entries.append(("data\\static_l.version", b"_mod\n"))        # 0017: low-LOD family redirect
         entries.append(("data\\worldbuilder.version", b"_mod\n"))    # 0017: worldbuilder family redirect
-        pack_big.pack(str(bigpath), entries)
-        with open(bigpath, "rb") as fh:
-            os.fsync(fh.fileno())
-        if not big_is_complete(bigpath):
-            sys.exit("error: the packed big failed its integrity check (not a complete BIG4) — refusing.")
-        # DEBUG (step 5): the packed big + its archived entry names/sizes.
-        if _DEBUG:
-            dlog(f"[debug] packed big: {bigpath} ({bigpath.stat().st_size:,} bytes)")
+        # OUTPUT FORM depends on the base (finding 0057). A sparse merge onto a LOOSE community overlay must deploy
+        # LOOSE: a loose search-path file out-prioritizes a big-archived one at the same VFS path, so a big would be
+        # shadowed by the community overlay. Emit a loose overlay dir and skip the (shadowed, 2 GB) big. Otherwise
+        # pack the standalone mod big as before.
+        loose_data = None
+        if sparse_merge:
+            loose_data = outdir / "loose" / "data"
+            loose_data.mkdir(parents=True, exist_ok=True)
             for arch, blob in entries:
-                dlog(f"[debug]   entry {arch} ({len(blob):,} bytes)")
+                (loose_data / Path(arch.replace("\\", "/")).name).write_bytes(blob)
+            print(f"  SPARSE merge → wrote a LOOSE overlay at {loose_data} (the deployable form; a big would be "
+                  f"shadowed by the community loose overlay).")
+        else:
+            pack_big.pack(str(bigpath), entries)
+            with open(bigpath, "rb") as fh:
+                os.fsync(fh.fileno())
+            if not big_is_complete(bigpath):
+                sys.exit("error: the packed big failed its integrity check (not a complete BIG4) — refusing.")
+            if _DEBUG:
+                dlog(f"[debug] packed big: {bigpath} ({bigpath.stat().st_size:,} bytes)")
+                for arch, blob in entries:
+                    dlog(f"[debug]   entry {arch} ({len(blob):,} bytes)")
 
         # 5b. optional [strings] table in mod.toml → a LOCAL-ONLY <name>-strings.big (custom unit names/tooltips).
         strings_big = _build_strings_big(spec, name, outdir, cfg, pack_big)
 
-        # 6. the mod's own SkuDef (add-big each big) + a LOCAL-ONLY readme (loud about EA-derived / do-not-share).
-        sku_lines = [f"add-big {name}.big"] + ([f"add-big {strings_big.name}"] if strings_big else [])
+        # 6. the mod's own SkuDef + a LOCAL-ONLY readme (loud about EA-derived / do-not-share). A sparse merge
+        #    mounts its LOOSE overlay (add-search-path); a complete build adds its big(s).
+        if sparse_merge:
+            sku_lines = ["add-search-path loose/"]
+        else:
+            sku_lines = [f"add-big {name}.big"] + ([f"add-big {strings_big.name}"] if strings_big else [])
         (outdir / f"{name}.skudef").write_text("\n".join(sku_lines) + "\n", encoding="utf-8")
         _write_local_readme(outdir, name, cfg, stream, ov["label"])
 
         # 7. optional: install into Mods/ (owned folder; never touches EA files).
         installed = None
-        if args.install:
+        if args.install and sparse_merge:
+            # The sparse-merge deploy makes our overlay the SOLE static owner, which means moving the community
+            # overlay's static family aside — a change to community files not automated from here yet (finding
+            # 0057). Point at the ready loose artifact + the recipe instead of installing a shadowed copy.
+            print(f"  NOTE: --install is not wired for the sparse-merge (loose, sole-owner) deploy yet. The loose "
+                  f"overlay is ready at {loose_data.parent}; deploy per finding 0057 (move the community static "
+                  f"family aside, mount this above the community config).")
+        elif args.install:
             (mods,) = _need(cfg, "mods_dir")
             dest = Path(mods) / name
             dest.mkdir(parents=True, exist_ok=True)
@@ -2863,14 +2954,18 @@ def cmd_mod_build_local(args) -> int:
             installed = dest
             dlog(f"[debug] installed to: {dest}")
 
-        dlog(f"[debug] build complete: out={outdir} big={bigpath} "
-             f"({len(replace)} replaced, {len(insert)} inserted)")
-        print(f"\n  ✓ built LOCAL complete mod — {len(replace)} replaced, {len(insert)} inserted.")
-        print(f"  ⚠ LOCAL-ONLY: this big carries EA-derived base/patch bytes — do NOT share it. "
+        dlog(f"[debug] build complete: out={outdir} ({len(replace)} replaced, {len(insert)} inserted)")
+        print(f"\n  ✓ built LOCAL {'sparse-merge' if sparse_merge else 'complete'} mod — "
+              f"{len(replace)} replaced, {len(insert)} inserted.")
+        print(f"  ⚠ LOCAL-ONLY: carries EA-derived base/patch bytes — do NOT share it. "
               f"(Shareable path: `openwrath mod package` + assemble-at-install; finding 0016.)")
         print(f"  package: {outdir}")
-        print(f"    {name}.big      ({bigpath.stat().st_size:,} bytes; stream data\\{stream})")
-        print(f"    {name}.skudef   (add-big {name}.big)")
+        if sparse_merge:
+            print(f"    loose/data/     (sparse merge onto {ov['label']}; deploy LOOSE per finding 0057)")
+            print(f"    {name}.skudef   (add-search-path loose/)")
+        else:
+            print(f"    {name}.big      ({bigpath.stat().st_size:,} bytes; stream data\\{stream})")
+            print(f"    {name}.skudef   (add-big {name}.big)")
         print(f"    README.txt")
         if installed:
             print(f"  installed to:  {installed}")

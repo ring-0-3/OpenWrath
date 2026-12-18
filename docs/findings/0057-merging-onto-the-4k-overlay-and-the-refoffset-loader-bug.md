@@ -119,14 +119,25 @@ unnecessary.)
 - **In-game, retail 1.3 / Steam-Proton, standard map:** loads to menu, skirmish, Raider Buggy builds and renders at
   3× in the 4K skin. (Test on a **standard** map — R23/tournament maps crash at match-start on their own, 0017.)
 
-## Still open (code work queued — do NOT assume done)
+## Landed in the toolchain
 
-- **`load()` fix is committed-pending** and must ship with the **EA round-trip gates re-run green** (mesh-repack +
-  roundtrip) as discipline for a core SSOT edit — it is a proven no-op on EA but the gate is the authority.
-- **`mod build-local` does NOT yet do this merge.** The winning artifact was produced by the merge machinery driven
-  from a script; `cmd_mod_build_local` still assembles the *complete* stream (> 2 GiB for a 4K merge) and deploys a
-  big. The merger needs: detect a sparse community overlay → splice onto it (not `assemble_complete_stream`) → keep
-  base max-chunk → explicit retag → **loose, sole-overlay deploy**. Until then this recipe is script-driven.
+- **The `load()` refOff fix is committed** (`b7588be`) with the **EA gates green** — a full-stream `static_common`
+  load→save is **byte-exact** on all four files, and the mesh-repack gate is **50/50 byte-exact**, as discipline for
+  a core SSOT edit (it is a proven no-op on manifest-ordered EA data).
+- **`mod build-local` now does the sparse merge automatically.** `cmd_mod_build_local` detects a sparse community
+  overlay (`_overlay_is_sparse`) and, for one, splices onto the overlay's OWN sparse stream (not
+  `assemble_complete_stream`), then `_keep_base_maxchunk` (hdr[4..6] ≥ base) + `_retag_stream` + the same keep on
+  the low-LOD twin, and emits a **loose overlay** dir with an `add-search-path` skudef (a big would be shadowed).
+  A non-sparse / non-community base keeps the tested complete-assembly path unchanged (`--no-merge` still builds a
+  valid big). **Verified: the build-local loose output is byte-exact (all 12 files) to the deployed, in-game-proven
+  artifact**, and the complete path still builds.
+
+## Still open
+
+- **`build-local --install` is not wired for the sparse-merge deploy** (it prints the loose artifact path + the
+  recipe instead). The deploy makes our overlay the SOLE static owner, which means moving the community overlay's
+  static family aside — a change to community files not yet automated. For now, deploy the emitted `loose/` per the
+  recipe above (move the community static family aside, mount `add-search-path loose/` above the community config).
 
 ## Reuse map (do NOT re-derive — invariant 3)
 
