@@ -18,6 +18,9 @@ together. Read the concept path in order — no prior modding experience assumed
 - [`docs/04-references-and-the-import-graph`](../docs/04-references-and-the-import-graph/README.md) — how assets
   link across streams, and why a mod is an overlay on the base game.
 
+When you want to read the *code* (not just the concepts) — the C#/Python you need, the source tree, the two
+pipelines, and where each abstraction lives — see [`CODE-MAP.md`](CODE-MAP.md).
+
 ## 2. Use it (drive the tool)
 
 You understand a tool far better once you've *driven* it. Set up the modkit and make a tiny mod end-to-end —
@@ -35,9 +38,9 @@ feature — it's to get the *feel* of the codebase, so later your energy goes to
 Planned:
 
 - **A sequence of guided exercises** — each builds a small, pluggable addition against the real code and its
-  tests, with a worked solution to check against. (The first, "add a modkit command," exists as a standalone
-  walkthrough; as `mod new` / `mod add` land as real features, the exercises move to additions that *don't*
-  overlap the core, so each onboardee can do their own.)
+  tests, with a worked solution to check against. (`mod new` / `mod add` have since landed as real CLI features,
+  so the exercises target additions that *don't* overlap the core — e.g. a new `openwrath` subcommand or a small
+  decompiler renderer — so each onboardee can do their own.)
 - **A practice harness** — a tool that reproduces the codebase with one chosen part removed, so you can try
   *reimplementing* a real piece (a command, a renderer, a container parser) against the existing tests, in
   isolation. Re-deriving real code is one of the fastest ways to truly own a subsystem.

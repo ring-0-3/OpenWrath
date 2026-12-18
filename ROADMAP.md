@@ -481,6 +481,26 @@ anyone can *check*, not merely trust.
     above (default + an additive, derive-and-verify set of supported versions). Discipline: characterize the
     *mechanism*, reimplement clean, ship zero patch/EA content; each patch → a dated finding version-stamping its
     deltas. **For later** — the retail-1.3 byte-exact surface + the Blender/texture frontier come first.
+- 📋 **Native-Windows target — one core, both platforms (near-term, cheap).** OpenWrath does *not* carry two
+  codebases: the engine is already platform-agnostic C# (every project is plain `net8.0`, with no `DllImport`, no
+  `-windows` target framework, and no `System.Windows`/`Microsoft.Win32`), and the modkit is Python — so ".NET is
+  cross-platform" means "one core, built for Linux *and* Windows" is largely the architecture already. Today
+  Windows is served by running the Linux toolchain under **WSL** (parity + the filesystem-case-sensitivity class
+  already handled). Make **native Windows** (no WSL) a first-class build: a **Linux + Windows CI matrix** gated by
+  the same `roundtrip.sh --from-binary` oracle on *both*, with the residual platform quirks closed (path
+  separators, filesystem case-sensitivity, line endings). Low-risk, keeps the verified engine intact — this is how
+  the "shared core" idea lands in the stack that exists today.
+- 📋 **Rust reimplementation — long-horizon, gate-guarded.** A from-scratch Rust OpenWrath, for: a single
+  self-contained **static binary** (no .NET runtime to install), one `cargo` codebase → **Linux / Windows / macOS**,
+  native **speed**, a codebase that's **solo-maintainable in Rust**, and **interop with the SAGE-Rust ecosystem**
+  (the native-Rust RA3 `BinaryAssetBuilder` is prior art that a Rust SAGE compiler works at 1.0 scale). **The
+  decidable gate is what makes this safe — rare among rewrites:** port **type-by-type**, and for each type the
+  round-trip gate proves the Rust output byte-identical to **both** EA's shipped bytes **and** the existing C#
+  engine's output, so the verified C# engine serves as a *second reference oracle* and the migration is incremental
+  and provable, never a trust leap. Natural phasing: the **engine** (compiler/decompiler) first — where the perf,
+  single-binary and ecosystem-alignment wins concentrate *and* the gate can verify it — while the **Python modkit
+  stays** (already cross-platform), with the gate as the contract between them. **Non-goal:** shipping any
+  Rust-emitted type the gate has not proven byte-exact. Rust buys a binary and a codebase, never a relaxed oracle.
 
 ## Content pipeline
 - ✅ Mod pipeline utilities in `pytools/` (BIG4 archive, RefPack, stream/manifest inspect + splice).
