@@ -3051,7 +3051,7 @@ def cmd_mod_build_local(args) -> int:
         # 6. the mod's own SkuDef + a LOCAL-ONLY readme (loud about EA-derived / do-not-share). A community merge
         #    mounts its LOOSE overlay (add-search-path); a standalone build adds its big(s).
         if ov["is_community"]:
-            sku_lines = ["add-search-path loose/"]
+            sku_lines = ["add-search-path loose/"] + ([f"add-big {strings_big.name}"] if strings_big else [])
         else:
             sku_lines = [f"add-big {name}.big"] + ([f"add-big {strings_big.name}"] if strings_big else [])
         (outdir / f"{name}.skudef").write_text("\n".join(sku_lines) + "\n", encoding="utf-8")
