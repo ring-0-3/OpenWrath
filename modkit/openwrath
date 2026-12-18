@@ -2740,11 +2740,27 @@ def cmd_mod_build_local(args) -> int:
     """Assemble a COMPLETE, loadable static mod locally from the running patch's overlay + the user's
     edits. EA-derived (rides the patch overlay's bytes) → local-only, never shareable."""
     import tempfile, shutil
-    proj = Path(args.project).resolve()
-    spec = _read_mod_spec(proj)
-    name = spec.get("name", proj.name)
-    sources = [proj / s for s in spec.get("sources", [])] or sys.exit("error: mod.toml needs sources")
-    stream = args.stream or spec.get("stream") or "static_mod"
+    # Multi-project COMBINE front end: one or more mod projects merged into ONE overlay (mods that each own the
+    # static family are mutually exclusive — 0017 — so combining means one merged stream, not stacked overlays).
+    # A single project is just the N=1 case. Inter-mod conflicts (two mods editing the same record) are refused
+    # unless --last-wins. docs/design/multi-mod-merger.md.
+    raw = args.project if isinstance(args.project, list) else [args.project]
+    projects = [Path(p).resolve() for p in raw]
+    specs = [(p, _read_mod_spec(p)) for p in projects]
+    multi = len(projects) > 1
+    proj = projects[0]                       # primary: merge-plan default + sample paths (overlay-conflict only)
+    spec = specs[0][1]
+    streams = {(args.stream or sp.get("stream") or "static_mod") for _, sp in specs}
+    if len(streams) > 1:
+        sys.exit(f"error: the projects target different streams {sorted(streams)} — combine only mods for one "
+                 f"stream into one overlay.")
+    stream = streams.pop()
+    if getattr(args, "name", None):
+        name = args.name
+    elif multi:
+        name = "combo-" + "-".join(sp.get("name", p.name) for p, sp in specs)
+    else:
+        name = spec.get("name", proj.name)
     if stream != "static_mod":
         # splice_asset / insert_asset operate on static_mod.*-named files; other families need the
         # same normalization wired for their stem. Scoped to static for now (the 0016 subject).
@@ -2758,19 +2774,53 @@ def cmd_mod_build_local(args) -> int:
             sys.exit("error: Kane's Wrath appears to be RUNNING — close it before --install "
                      "(or pass --force).")
 
-    # Pre-flight validation (same gate as bake), unless skipped.
+    # Pre-flight validation (same gate as bake), unless skipped — every project.
     if not getattr(args, "no_check", False):
         print("pre-flight check:")
-        if run_mod_check(cfg, proj, quiet=False):
-            sys.exit("error: pre-flight check found problems (above) — fix them or re-run with "
-                     "--no-check to build anyway.")
+        for p, sp in specs:
+            if run_mod_check(cfg, p, quiet=False):
+                sys.exit(f"error: pre-flight check found problems in '{sp.get('name', p.name)}' (above) — fix "
+                         f"them or re-run with --no-check to build anyway.")
         print()
-    print(f"building LOCAL complete '{name}' — assembling the full '{stream}' from your base chain + your edits\n")
+    if multi:
+        print(f"COMBINING {len(projects)} mods into '{name}' → one '{stream}' overlay: "
+              f"{', '.join(sp.get('name', p.name) for p, sp in specs)}\n")
+    else:
+        print(f"building LOCAL complete '{name}' — assembling the full '{stream}' from your base chain + your edits\n")
 
     work = Path(tempfile.mkdtemp(prefix="openwrath-local-"))
     try:
-        # 1. compile each source; collect the override assets it declares (shared with bake).
-        to_splice, all_iids = _collect_override_assets(cfg, sources, work)
+        # 1. compile each PROJECT's sources; merge into one splice list with inter-mod conflict detection.
+        #    A conflict = two mods editing the SAME record (tid,iid). Project order = precedence; the last-listed
+        #    mod wins each conflict, but only with --last-wins — otherwise refuse (combining must never silently
+        #    let one mod overwrite another). N=1 is the ordinary single-mod build.
+        all_iids: set = set()
+        chosen: dict = {}            # (tid,iid) -> ((tid,iid,asset,manifest), winning-mod-name)
+        conflicts: dict = {}         # (tid,iid) -> [mod names, in encounter order]
+        for p, sp in specs:
+            pname = sp.get("name", p.name)
+            psources = [p / s for s in sp.get("sources", [])]
+            if not psources:
+                sys.exit(f"error: {p}/mod.toml needs sources")
+            if multi:
+                print(f"  [{pname}]")
+            pts, _piids = _collect_override_assets(cfg, psources, work / f"proj_{p.name}")
+            for (t, i, af, mf) in pts:
+                key = (t, i)
+                if key in chosen and chosen[key][1] != pname:
+                    conflicts.setdefault(key, [chosen[key][1]]).append(pname)
+                chosen[key] = ((t, i, af, mf), pname)   # later project overwrites → last-listed wins
+                all_iids.add(i)
+        if conflicts:
+            rows = [f"      {t:08x}:{i:08x}  edited by: {' , '.join(ps)}" for (t, i), ps in conflicts.items()]
+            if not getattr(args, "last_wins", False):
+                sys.exit(f"error: {len(conflicts)} record(s) are edited by more than one mod (inter-mod conflict):\n"
+                         + "\n".join(rows)
+                         + "\n       Combining would let one mod silently overwrite another. Re-run with "
+                           "--last-wins to take the LAST-listed mod's version of each, or drop a conflicting edit.")
+            for (t, i), ps in conflicts.items():
+                print(f"  ⚠ inter-mod conflict {t:08x}:{i:08x}: {' , '.join(ps)} → '{ps[-1]}' wins (--last-wins)")
+        to_splice = [v[0] for v in chosen.values()]
 
         # 2. assemble a COMPLETE base stream from the running patch overlay + the base chain (finding 0016).
         #    A mod's static_mod must be COMPLETE (every asset real-data) so each asset's imports resolve to a
@@ -2988,8 +3038,15 @@ def cmd_mod_build_local(args) -> int:
                 for arch, blob in entries:
                     dlog(f"[debug]   entry {arch} ({len(blob):,} bytes)")
 
-        # 5b. optional [strings] table in mod.toml → a LOCAL-ONLY <name>-strings.big (custom unit names/tooltips).
-        strings_big = _build_strings_big(spec, name, outdir, cfg, pack_big)
+        # 5b. optional [strings] table(s) → a LOCAL-ONLY <name>-strings.big (custom unit names/tooltips). Merge
+        #     every combined project's [strings] (later project wins a duplicate label; the engine loads ONE table).
+        merged_strings: dict = {}
+        for _p, _sp in specs:
+            for _k, _v in (_sp.get("strings") or {}).items():
+                if _k in merged_strings and merged_strings[_k] != _v:
+                    print(f"  ⚠ string label '{_k}' set by more than one mod → last wins")
+                merged_strings[_k] = _v
+        strings_big = _build_strings_big({"strings": merged_strings}, name, outdir, cfg, pack_big)
 
         # 6. the mod's own SkuDef + a LOCAL-ONLY readme (loud about EA-derived / do-not-share). A community merge
         #    mounts its LOOSE overlay (add-search-path); a standalone build adds its big(s).
@@ -7791,7 +7848,13 @@ def main() -> int:
     bl = mod.add_parser("build-local", parents=[common],
                         help="assemble a COMPLETE, loadable static mod from your running patch overlay "
                              "+ your edits (EA-derived → LOCAL-ONLY, not shareable)")
-    bl.add_argument("project", help="path to the mod project dir (contains mod.toml)")
+    bl.add_argument("project", nargs="+",
+                    help="one or more mod project dirs (each contains mod.toml); multiple = COMBINE them into "
+                         "one overlay (mutually-exclusive overlays can't stack — 0017)")
+    bl.add_argument("--name", help="output mod name when combining (default: combo-<mod1>-<mod2>-…)")
+    bl.add_argument("--last-wins", dest="last_wins", action="store_true",
+                    help="when combining, resolve an inter-mod conflict (two mods editing the same record) by "
+                         "taking the LAST-listed mod's version; without it, a conflict aborts the build")
     bl.add_argument("--stream", help="overlay stream (default: mod.toml stream, else static_mod)")
     bl.add_argument("--out", help="output dir (default: <project>/dist-local/<name>)")
     bl.add_argument("--install", action="store_true",
