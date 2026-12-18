@@ -172,3 +172,18 @@ nearly fills the ceiling by itself (it replaces ~5.7k textures with 4K versions)
 the stream by ~0 and are nearly free; **inserts** (new meshes/textures — the strider) spend that ~23.5 MiB budget. A
 merge onto the 4K must therefore **sum projected instance data and refuse before crossing 2³¹** rather than ship a
 stream that crashes before splash (the `build-local` 2³¹ preflight, added this session).
+
+## Addendum (2026-12-18): multi-mod combine onto the 4K, proven in-game
+
+`build-local` now accepts **N project dirs** and merges them into one overlay (mutually-exclusive overlays can't
+stack — 0017): each project compiles separately, the splice lists merge, inter-mod conflicts (two mods editing the
+same record) are refused unless `--last-wins`, `[strings]` tables merge, and the 2³¹ preflight sums the whole
+combined splice. N=1 stays byte-exact to the single-mod deploy.
+
+**Proven in-game:** the 3× Raider-Buggy skin edit **+** the Nod Strider (a new buildable unit, 15 inserts) combined
+onto the 4K in one `static_mod` — projected **2,123,622,837** (fits, ~22.8 MiB headroom). In-game the Strider builds,
+renders and walks in the 4K's remastered Nod skin while the buggy stays 3×. This closes three uncertainties: the
+2³¹-budget merge approach is right; the Strider's 3 `--adopt-schema` W3DMesh **inserts render** (0010 layout matches
+for inserts, not just replaces); and the "dangling" build-animation refs (tid `0x2448ae30`) are **genuine
+cross-stream** per **0054**, not danglers — the absolute single-stream closure check over-reports, so verify closure
+**differentially against a known-good build**, not by an absolute scan.
