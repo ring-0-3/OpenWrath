@@ -2690,6 +2690,52 @@ def _retag_stream(prefix: str) -> None:
         sys.exit(f"error: StreamChecksum retag failed:\n{r.stdout}{r.stderr}")
 
 
+# Finding 0057 addendum (2026-12-18): a static stream whose TotalInstanceDataSize reaches 2^31 brings the game
+# window up then crashes BEFORE the splash. Empirically isolated: a complete merge made ref-for-ref identical to a
+# working sparse stream (0/23,132 refs differ, same checksum/max-chunk) crashed only because it crossed this; the
+# sparse twin at 2,122,829,061 loads and plays. Bracketed (2.122 GB loads, 2.286 GB crashes), NOT byte-bisected —
+# 2^31 is the obvious signed-32-bit-offset mechanism, but that is inference, not a derived engine internal
+# (no-engine-RE). Treat it as a HARD ceiling. The 4K base alone is already ~23.5 MiB under it.
+_STREAM_INST_LIMIT = 2 ** 31  # 2,147,483,648 bytes
+
+
+def _manifest_inst_by_iid(manifest_path) -> dict:
+    """{InstanceId: InstanceDataSize} from a v5 manifest, read directly from the same <4I7i> entry layout
+    _overlay_is_sparse / linked_stream use (invariant 3, no re-derive): iid at entry+4, InstanceDataSize at
+    entry+32 (0 for a deferred entry)."""
+    import struct
+    b = Path(manifest_path).read_bytes()
+    n = struct.unpack_from("<11I", b, 4)[2]
+    out = {}
+    for i in range(n):
+        o = MANIFEST_V5_HDR + i * MANIFEST_ENTRY
+        out[struct.unpack_from("<I", b, o + 4)[0]] = struct.unpack_from("<i", b, o + 32)[0]
+    return out
+
+
+def _project_total_inst(base_manifest, replace, insert) -> tuple:
+    """EXACT projected TotalInstanceDataSize after a splice, from manifests ONLY (computed BEFORE the splice).
+    save() sets hdr[3] = Σ InstanceDataSize over all entries, and the only entries whose inst changes are the ones
+    we splice, so:  projected = base_hdr3 + Σ_replace(new - base[id]) + Σ_insert(new).  A REPLACE of a deferred base
+    entry (base[id]=0) grows the stream by the full new size; an INSERT adds its full size; a REPLACE of a real base
+    entry adds only the delta. new sizes come from each edit's compile manifest. Returns (base_hdr3, projected)."""
+    import struct
+    base_hdr3 = struct.unpack_from("<11I", Path(base_manifest).read_bytes()[:48], 4)[3]
+    base_inst = _manifest_inst_by_iid(base_manifest)
+    cache = {}
+    def new_inst(iid, mf):
+        mf = str(mf)
+        if mf not in cache:
+            cache[mf] = _manifest_inst_by_iid(mf)
+        return cache[mf].get(iid, 0)
+    proj = base_hdr3
+    for (_t, i, _af, mf) in replace:
+        proj += new_inst(i, mf) - base_inst.get(i, 0)
+    for (_t, i, _af, mf) in insert:
+        proj += new_inst(i, mf)
+    return base_hdr3, proj
+
+
 def cmd_mod_build_local(args) -> int:
     """Assemble a COMPLETE, loadable static mod locally from the running patch's overlay + the user's
     edits. EA-derived (rides the patch overlay's bytes) → local-only, never shareable."""
@@ -2759,7 +2805,11 @@ def cmd_mod_build_local(args) -> int:
         # onto its OWN sparse stream instead — it stays loadable because deferred refs resolve to the base chain,
         # and the loader now reads refs by refOff (commit b7588be) so the splice onto a non-manifest-ordered base
         # is correct. A non-sparse / non-community base keeps the tested complete-assembly path unchanged.
-        sparse_merge = ov["is_community"] and _overlay_is_sparse(ov["manifest"])
+        # OPENWRATH_FORCE_COMPLETE forces the complete assembly even onto a sparse community overlay — an escape
+        # hatch to test whether a >2 GiB complete stream is actually unloadable (the 2 GiB boundary is a stated
+        # correlation, not a proven limit; the one over-2 GiB crash was confounded by the pre-fix loader bug).
+        sparse_merge = (ov["is_community"] and _overlay_is_sparse(ov["manifest"])
+                        and not os.environ.get("OPENWRATH_FORCE_COMPLETE"))
         if sparse_merge:
             print("    SPARSE merge (0057): onto the overlay's own sparse stream — under 2 GiB, base max-chunk kept.")
             ov["extract"](chain)                                     # -> chain/static_mod.* : our sparse base
@@ -2820,6 +2870,24 @@ def cmd_mod_build_local(args) -> int:
             dlog("[debug]   schema-drift adopt_th: "
                  + ", ".join(f"tid={t:08x}->th={h:08x}" for t, h in adopt_th.items()))
 
+        # 3c. finding 0057: a static stream at/over 2^31 bytes of instance data brings the window up then crashes
+        #     before the splash. The projected total is EXACT from manifests (save() sums inst; only spliced entries
+        #     change), so refuse HERE — before the splice copies the base — rather than ship a stream that crashes.
+        #     Replace-only edits grow the stream ~0; inserts spend the (~23.5 MiB, on the 4K) budget.
+        base_hdr3, projected = _project_total_inst(comp / f"{stream}.manifest", replace, insert)
+        print(f"  2^31 preflight: projected {projected:,} / {_STREAM_INST_LIMIT:,} bytes "
+              f"(base {base_hdr3:,}, {projected - base_hdr3:+,} this merge; "
+              f"{_STREAM_INST_LIMIT - projected:,} headroom)")
+        if projected >= _STREAM_INST_LIMIT:
+            sys.exit(
+                f"error: this merge would make '{stream}' {projected:,} bytes of instance data — over the 2^31 "
+                f"ceiling ({_STREAM_INST_LIMIT:,}) by {projected - _STREAM_INST_LIMIT:,}. A static stream at/over "
+                f"2^31 brings the window up then crashes before the splash (finding 0057, empirically isolated).\n"
+                f"       Base '{ov['label']}' is already {base_hdr3:,} ({_STREAM_INST_LIMIT - base_hdr3:,} bytes of "
+                f"headroom); this merge adds {projected - base_hdr3:,}.\n"
+                f"       Replace-only edits are nearly free; INSERTS (new meshes/textures) spend the budget — drop or "
+                f"shrink inserts, or merge onto a smaller base.")
+
         # 4. apply the overrides into the complete stream (shared engine with bake).
         cur = _apply_overrides(work, comp, stream, name, replace, insert, adopt_th)
         dlog(f"[debug] applied overrides -> stream dir: {cur}")
@@ -2834,17 +2902,19 @@ def cmd_mod_build_local(args) -> int:
         #     Scoped to refs pointing at THIS build's new inserts, so EA's shipped cross-stream refs are untouched.
         _resolve_weak_render_refs(cur, stream, {i for (_t, i, _af, _mf) in insert})
 
-        # 4d. finding 0057: the sparse-merge splice kept the overlay's StreamChecksum (save() does not recompute
-        #     hdr[0]) and save() understated the max-chunk header from only the chunks physically present. Restore
-        #     the base's max-chunk (>= the assembled stream's, since the engine sizes buffers for the deferred base
-        #     chunks too — an understated MaxRelocationChunkSize is the 0017 'final crash'), then retag once. The
-        #     complete path already carries a valid checksum/header from assemble_complete_stream, so skip it there.
-        if sparse_merge:
-            bf, af = _keep_base_maxchunk(cur / f"{stream}.manifest", chain / f"{stream}.manifest")
-            if bf != af:
-                print(f"  kept base max-chunk header (0017/0057): {bf} -> {af}")
+        # 4d. finding 0057: when merging onto a community overlay the splice can leave the StreamChecksum stale —
+        #     save() keeps hdr[0] from the base, and _autoorder only retags when it actually reorders (a REPLACE-only
+        #     mod does not), so a changed refcount would desync the imports. Retag once for any community merge. For
+        #     the SPARSE path also restore the base's max-chunk (>= the assembled stream's, since the engine sizes
+        #     buffers for the deferred base chunks too — an understated MaxRelocationChunkSize is the 0017 'final
+        #     crash'); the complete path recomputes max-chunk correctly from its all-real chunks, so skip it there.
+        if ov["is_community"]:
+            if sparse_merge:
+                bf, af = _keep_base_maxchunk(cur / f"{stream}.manifest", chain / f"{stream}.manifest")
+                if bf != af:
+                    print(f"  kept base max-chunk header (0017/0057): {bf} -> {af}")
             _retag_stream(str(cur / stream))
-            print("  retagged StreamChecksum for the sparse merge (0057)")
+            print(f"  retagged StreamChecksum for the {'sparse' if sparse_merge else 'complete'} community merge (0057)")
 
         # 5. pack the standalone LOCAL mod big with LOWERCASE archived names + `data\<family>.version`.
         #    IN-GAME FINDING (0016, control test 2026-11-24): a mod big that shadows the patch overlay with the
@@ -2895,17 +2965,17 @@ def cmd_mod_build_local(args) -> int:
             entries.append((f"data\\{family}.version", ver_bytes))   # data\static.version = b"_mod\n"
         entries.append(("data\\static_l.version", b"_mod\n"))        # 0017: low-LOD family redirect
         entries.append(("data\\worldbuilder.version", b"_mod\n"))    # 0017: worldbuilder family redirect
-        # OUTPUT FORM depends on the base (finding 0057). A sparse merge onto a LOOSE community overlay must deploy
-        # LOOSE: a loose search-path file out-prioritizes a big-archived one at the same VFS path, so a big would be
+        # OUTPUT FORM depends on the base (finding 0057). A merge onto a LOOSE community overlay must deploy LOOSE:
+        # a loose search-path file out-prioritizes a big-archived one at the same VFS path, so a big would be
         # shadowed by the community overlay. Emit a loose overlay dir and skip the (shadowed, 2 GB) big. Otherwise
-        # pack the standalone mod big as before.
+        # pack the standalone mod big as before. (True for both the sparse merge and a forced-complete community merge.)
         loose_data = None
-        if sparse_merge:
+        if ov["is_community"]:
             loose_data = outdir / "loose" / "data"
             loose_data.mkdir(parents=True, exist_ok=True)
             for arch, blob in entries:
                 (loose_data / Path(arch.replace("\\", "/")).name).write_bytes(blob)
-            print(f"  SPARSE merge → wrote a LOOSE overlay at {loose_data} (the deployable form; a big would be "
+            print(f"  community merge → wrote a LOOSE overlay at {loose_data} (the deployable form; a big would be "
                   f"shadowed by the community loose overlay).")
         else:
             pack_big.pack(str(bigpath), entries)
@@ -2921,9 +2991,9 @@ def cmd_mod_build_local(args) -> int:
         # 5b. optional [strings] table in mod.toml → a LOCAL-ONLY <name>-strings.big (custom unit names/tooltips).
         strings_big = _build_strings_big(spec, name, outdir, cfg, pack_big)
 
-        # 6. the mod's own SkuDef + a LOCAL-ONLY readme (loud about EA-derived / do-not-share). A sparse merge
-        #    mounts its LOOSE overlay (add-search-path); a complete build adds its big(s).
-        if sparse_merge:
+        # 6. the mod's own SkuDef + a LOCAL-ONLY readme (loud about EA-derived / do-not-share). A community merge
+        #    mounts its LOOSE overlay (add-search-path); a standalone build adds its big(s).
+        if ov["is_community"]:
             sku_lines = ["add-search-path loose/"]
         else:
             sku_lines = [f"add-big {name}.big"] + ([f"add-big {strings_big.name}"] if strings_big else [])
@@ -2932,7 +3002,7 @@ def cmd_mod_build_local(args) -> int:
 
         # 7. optional: install into Mods/ (owned folder; never touches EA files).
         installed = None
-        if args.install and sparse_merge:
+        if args.install and ov["is_community"]:
             # The sparse-merge deploy makes our overlay the SOLE static owner, which means moving the community
             # overlay's static family aside — a change to community files not automated from here yet (finding
             # 0057). Point at the ready loose artifact + the recipe instead of installing a shadowed copy.
@@ -2955,13 +3025,13 @@ def cmd_mod_build_local(args) -> int:
             dlog(f"[debug] installed to: {dest}")
 
         dlog(f"[debug] build complete: out={outdir} ({len(replace)} replaced, {len(insert)} inserted)")
-        print(f"\n  ✓ built LOCAL {'sparse-merge' if sparse_merge else 'complete'} mod — "
-              f"{len(replace)} replaced, {len(insert)} inserted.")
+        _merge_kind = ("sparse-merge" if sparse_merge else "complete-merge") if ov["is_community"] else "complete"
+        print(f"\n  ✓ built LOCAL {_merge_kind} mod — {len(replace)} replaced, {len(insert)} inserted.")
         print(f"  ⚠ LOCAL-ONLY: carries EA-derived base/patch bytes — do NOT share it. "
               f"(Shareable path: `openwrath mod package` + assemble-at-install; finding 0016.)")
         print(f"  package: {outdir}")
-        if sparse_merge:
-            print(f"    loose/data/     (sparse merge onto {ov['label']}; deploy LOOSE per finding 0057)")
+        if ov["is_community"]:
+            print(f"    loose/data/     ({_merge_kind} onto {ov['label']}; deploy LOOSE per finding 0057)")
             print(f"    {name}.skudef   (add-search-path loose/)")
         else:
             print(f"    {name}.big      ({bigpath.stat().st_size:,} bytes; stream data\\{stream})")

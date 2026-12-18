@@ -68,8 +68,10 @@ can't coexist — the edit must be merged **into** the 4K's stream. The working 
 before launch:
 
 1. **Base = the 4K's own sparse stream, not an assembled complete one.** `assemble_complete_stream` fills all 17,450
-   deferred entries → **2.286 GB**, which **crosses 2³¹ and silently crashes at startup** (observed; likely a 32-bit
-   signed offset). The 4K stays sparse at **2.122 GB** on purpose. So splice onto the sparse 4K directly:
+   deferred entries → **2.286 GB**, which **crosses 2³¹ and crashes at startup** — now **empirically isolated** (see
+   the addendum below): the complete stream and the working sparse stream were made **ref-for-ref identical** (0 of
+   23,132 entries' refs differ), same checksum, same max-chunk, so **size was the only variable**, and it flipped
+   load→crash. The 4K stays sparse at **2.122 GB** on purpose. So splice onto the sparse 4K directly:
    `linked_stream.apply_many(<4K stream dir>, out, "static_mod", replaces=<compiled edits>, inserts=[])`.
 2. **Splice with the real primitive** (`apply_many` → `replace()`), refs taken from each edit's **compile manifest** —
    never a hand-rolled raw-chunk copy (an early hand-splice mis-wired NEWSKIN to a building-door container; the
@@ -145,3 +147,28 @@ unnecessary.)
 checksum authority; `build_overlay.py NONE …` builds the deferred twin and **keeps base max-chunk**; the 2 GiB
 boundary + `.version`/sole-overlay rules are **0017**; the `add-config` chain + loose-beats-big precedence are
 **0056**; the data-class pass-through for the buggy's textures is **0024**.
+
+## Addendum (2026-12-18): the 2 GiB boundary, empirically isolated
+
+Earlier the >2³¹ crash was *confounded*: the only over-2 GiB stream we had built (the 2.286 GB complete merge) was
+produced **before** the `load()` fix, so its refs were scrambled too — the crash could have been size *or* the loader
+bug. A clean A/B, now that `load()` is fixed, removes the confound:
+
+- Forced a **complete** merge onto the 4K (`OPENWRATH_FORCE_COMPLETE=1 … mod build-local`, the escape hatch added for
+  exactly this test) with the fixed loader. Result: **2,286,412,801 bytes, over 2³¹**, checksum synced, twin matched.
+- Proved it **ref-for-ref identical** to the working **2,122,829,061-byte** sparse deploy: **0 of 23,132** entries'
+  refs differ; the only delta is 17,445 records carrying real base-chain data instead of deferring (+163.6 MB).
+- In-game: the sparse (under 2³¹) loads and plays; the complete (over 2³¹) brings the **window up then crashes before
+  the splash** — a *distinct, earlier* failure than the loader-scramble crash (which got a few seconds into asset-DB
+  wiring). Size was the only variable, so **the boundary is real.**
+
+**Honest coverage / blind-spot (invariant 5, no-engine-RE):** we bracketed the boundary (2.122 GB loads, 2.286 GB
+crashes) but did **not** bisect the exact byte. 2³¹ = 2,147,483,648 sits inside that gap and is the obvious mechanism
+(a signed 32-bit offset field), but that mechanism is **inference from an observed boundary, not a derived engine
+internal.** Treat **2³¹ as a hard ceiling** for any merged stream.
+
+**Consequence for the merger:** the 4K sparse base is already **2,122,829,061 — only ~23.5 MiB under 2³¹.** The 4K
+nearly fills the ceiling by itself (it replaces ~5.7k textures with 4K versions). Replace-only edits (the buggy) grow
+the stream by ~0 and are nearly free; **inserts** (new meshes/textures — the strider) spend that ~23.5 MiB budget. A
+merge onto the 4K must therefore **sum projected instance data and refuse before crossing 2³¹** rather than ship a
+stream that crashes before splash (the `build-local` 2³¹ preflight, added this session).
