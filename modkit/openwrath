@@ -2690,6 +2690,39 @@ def _retag_stream(prefix: str) -> None:
         sys.exit(f"error: StreamChecksum retag failed:\n{r.stdout}{r.stderr}")
 
 
+_DISABLED_STATIC_DIR = "_openwrath_disabled_static"
+
+
+def _disable_community_static(data_dir, stream: str):
+    """Move a LIVE community overlay's static family — <stream>.*, its low-LOD twin, worldbuilder_mod.*, and the
+    three .version files — into a sibling `_openwrath_disabled_static/` so OUR merged overlay is the SOLE static
+    owner (0017 mutual exclusivity; two overlays declaring the static family collide → launch crash). The merged
+    stream already carries the community overlay's static content, so disabling its copy loses nothing; its
+    cdata/, stringhashes.*, shaders and tgaoverride/ are LEFT in place (not static families). Community files are
+    MOVED ASIDE, never edited, and the move is reversible (invariant 1). Idempotent: returns None if `data_dir`
+    is itself the disabled dir (a rebuild built `--onto` it) or holds no static family. Returns (aside_dir,
+    [moved names]) otherwise."""
+    import shutil
+    data_dir = Path(data_dir)
+    if data_dir.name == _DISABLED_STATIC_DIR:
+        return None
+    twin = f"{stream[:-4]}_l_mod" if stream.endswith("_mod") else f"{stream}_l"
+    stems = {stream.lower(), twin.lower(), "worldbuilder_mod"}
+    versions = {"static.version", "static_l.version", "worldbuilder.version"}
+    def is_family(p):
+        n = p.name.lower()
+        return (n in versions
+                or any(n == f"{s}{e}" for s in stems for e in (".bin", ".relo", ".imp", ".manifest")))
+    fam = [p for p in data_dir.iterdir() if p.is_file() and is_family(p)]
+    if not fam:
+        return None
+    aside = data_dir / _DISABLED_STATIC_DIR
+    aside.mkdir(exist_ok=True)
+    for p in fam:
+        shutil.move(str(p), str(aside / p.name))
+    return aside, sorted(p.name for p in fam)
+
+
 # Finding 0057 addendum (2026-12-18): a static stream whose TotalInstanceDataSize reaches 2^31 brings the game
 # window up then crashes BEFORE the splash. Empirically isolated: a complete merge made ref-for-ref identical to a
 # working sparse stream (0/23,132 refs differ, same checksum/max-chunk) crashed only because it crossed this; the
@@ -3060,12 +3093,29 @@ def cmd_mod_build_local(args) -> int:
         # 7. optional: install into Mods/ (owned folder; never touches EA files).
         installed = None
         if args.install and ov["is_community"]:
-            # The sparse-merge deploy makes our overlay the SOLE static owner, which means moving the community
-            # overlay's static family aside — a change to community files not automated from here yet (finding
-            # 0057). Point at the ready loose artifact + the recipe instead of installing a shadowed copy.
-            print(f"  NOTE: --install is not wired for the sparse-merge (loose, sole-owner) deploy yet. The loose "
-                  f"overlay is ready at {loose_data.parent}; deploy per finding 0057 (move the community static "
-                  f"family aside, mount this above the community config).")
+            # The community-merge deploy (finding 0057): drop our LOOSE overlay into Mods/<name>/, make it the
+            # SOLE static owner by moving the community overlay's static family aside (0017), and register the
+            # add-config above Core/Patch (shared with `mod activate`). Reversible throughout.
+            import types as _types
+            (mods,) = _need(cfg, "mods_dir")
+            dest = Path(mods) / name
+            if (dest / "loose").exists():
+                shutil.rmtree(dest / "loose")
+            shutil.copytree(loose_data.parent, dest / "loose")          # outdir/loose/  -> Mods/<name>/loose/
+            if strings_big:
+                shutil.copy2(strings_big, dest / strings_big.name)
+            shutil.copy2(outdir / f"{name}.skudef", dest / f"{name}.skudef")
+            # make our overlay the sole static owner (merged stream already carries the community's content).
+            moved = _disable_community_static(Path(ov["key_path"]).parent, stream)
+            if moved:
+                print(f"  moved {ov['label']}'s static family aside → {moved[0]} ({len(moved[1])} files, "
+                      f"reversible) so our overlay is the sole static owner (0017).")
+            else:
+                print(f"  {ov['label']}'s static family already disabled — our overlay is the sole static owner.")
+            # register the add-config above Core/Patch (reuses `mod activate`; backs up the pristine SkuDef).
+            cmd_mod_activate(_types.SimpleNamespace(name=name, force=True))
+            installed = dest
+            dlog(f"[debug] community-merge installed to: {dest}")
         elif args.install:
             (mods,) = _need(cfg, "mods_dir")
             dest = Path(mods) / name
@@ -7858,8 +7908,9 @@ def main() -> int:
     bl.add_argument("--stream", help="overlay stream (default: mod.toml stream, else static_mod)")
     bl.add_argument("--out", help="output dir (default: <project>/dist-local/<name>)")
     bl.add_argument("--install", action="store_true",
-                    help="also copy the mod into your Mods/ dir (still needs the master-SkuDef "
-                         "add-config line printed at the end to activate)")
+                    help="deploy into your Mods/ dir and activate. For a community merge this also moves the "
+                         "community overlay's static family aside (sole owner, 0017) and registers the add-config "
+                         "above Core/Patch; for a standalone build it copies the big + prints the add-config step")
     bl.add_argument("--no-check", dest="no_check", action="store_true",
                     help="skip the automatic pre-flight validation")
     bl.add_argument("--no-stream-cache", dest="no_stream_cache", action="store_true",
