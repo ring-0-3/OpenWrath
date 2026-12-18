@@ -103,12 +103,20 @@ class LinkedStream:
         pbin, binC = slices(binf, 8)       # InstanceDataSize
         prelo, reloC = slices(relof, 9)    # RelocationDataSize
         pimp, impC = slices(impf, 10)      # ImportsDataSize
-        refC, o = [], 0
+        # Each entry's refs live at its own AssetReferenceOffset (e[4]), NOT at a running cursor. The
+        # buffer is not always in manifest order: EA streams happen to be (so refOff == cumulative), but
+        # a community sparse overlay (e.g. the 4K addon) is not -- its real refs start partway in. A
+        # sequential read there mis-associates every ref (entry N gets entry M's targets) and the engine
+        # crashes wiring the asset DB. Slice by refOff; it is a byte offset, and the buffer is packed.
+        refC = []
         for e in E:
-            n = e[5] * 8                    # AssetReferenceCount * 8
-            refC.append(bytes(asset_ref_buf[o:o + n])); o += n
-        if o != arsz:
-            raise ValueError(f"AssetRefBuf size mismatch: consumed {o} != {arsz}")
+            off, n = e[4], e[5] * 8         # AssetReferenceOffset, AssetReferenceCount * 8
+            if off + n > arsz:
+                raise ValueError(f"AssetRefBuf slice out of bounds: refOff {off}+{n} > {arsz}")
+            refC.append(bytes(asset_ref_buf[off:off + n]))
+        total = sum(e[5] * 8 for e in E)
+        if total != arsz:
+            raise ValueError(f"AssetRefBuf size mismatch: refs total {total} != {arsz}")
         return cls(bytes(man[0:4]), hdr, E, binC, reloC, impC, refC, pbin, prelo, pimp,
                    bytes(ref_man_name_buf), asset_name_buf, src_name_buf)
 
