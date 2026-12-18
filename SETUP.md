@@ -19,6 +19,19 @@ for contributors — see [Lower level](#6-lower-level--contributor-raw-compile-d
 
 ## 1. Quick start — the `openwrath` CLI
 
+**The one-command path (recommended).** After cloning, put the CLI on your PATH and run `setup`: it
+builds the toolchain, detects your game, fetches + verifies EA's schema, extracts the base manifests,
+generates StringHashes, and installs the Blender add-on — one guided pass, zero to ready. Preview it
+first with `--dry-run` (runs nothing, writes no config):
+
+```bash
+export PATH="$PWD/modkit:$PATH"      # or call the CLI as ./modkit/openwrath
+openwrath setup --dry-run            # show exactly what it will do
+openwrath setup                      # zero -> ready  (add --quick to skip the slow StringHashes step)
+```
+
+**Or, step by step** — the same actions `setup` runs for you:
+
 ```bash
 # 1. clone + build the toolchain (see Prerequisites for .NET 8)
 cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64 && cd ..
@@ -139,6 +152,7 @@ Run `openwrath <cmd> -h` for the full flag set. Worked, end-to-end flows live in
 
 | Command | What it does |
 |---------|--------------|
+| `setup` | **zero-to-ready in one command**: build + `init` + `fetch-sdk` + `extract-manifests` + `gen-stringhashes` + `blender install` (preview with `--dry-run`, skip the slow step with `--quick`) |
 | `init` | guided setup: detect + confirm BYO paths + write `config.toml` |
 | `detect` | auto-discover install / prefix / mods / SDK and write config |
 | `show` | print the resolved config and flag missing paths |

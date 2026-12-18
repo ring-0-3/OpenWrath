@@ -200,6 +200,34 @@ def test_config_roundtrip():
         sb.close()
 
 
+def test_setup_dry_run_plans_without_side_effects():
+    """`openwrath setup --dry-run` prints the full zero->ready plan and runs NOTHING / writes no
+    config — the safe preview a newcomer (and this test) can rely on. Pure orchestration: the plan
+    echoes the exact sub-commands, honours the skip flags, and leaves no config behind. (The live
+    flow shells out to init/fetch-sdk/... which need the real SDK + game; dry-run is the CI-safe
+    slice that exercises the planning + flag-threading logic around that step.)"""
+    sb = Sandbox()
+    try:
+        ns = argparse.Namespace(dry_run=True, no_build=True, with_xml=True,
+                                skip_stringhashes=True, quick=False, skip_blender=True,
+                                yes=False, non_interactive=False, verbose=False, no_progress=False)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ow.cmd_setup(ns)
+        out = buf.getvalue()
+        assert rc == 0
+        assert "dry run" in out and "no config is written" in out
+        assert "[1/6] build toolchain : skip (--no-build)" in out   # --no-build honoured
+        assert "openwrath init" in out
+        assert "openwrath fetch-sdk --with-xml" in out              # --with-xml threaded through
+        assert "openwrath extract-manifests" in out
+        assert "skip (--quick/--skip-stringhashes)" in out          # step 5 skip honoured
+        assert "skip (--skip-blender)" in out                       # step 6 skip honoured
+        assert not ow.CONFIG_PATH.exists()                          # dry run touches nothing
+    finally:
+        sb.close()
+
+
 def test_show_path_accessor():
     """`openwrath show --path KEY` is the single machine-readable config accessor the gates /
     dev-env.sh rely on (invariant 3). It must emit ONLY the value on stdout, and exit non-zero

@@ -14,6 +14,7 @@ Design rules (hard):
     so there is nothing to gitignore and no path ever lands in version control.
 
 Subcommands:
+  setup         zero-to-ready in ONE command: build + init + fetch-sdk + extract-manifests + gen-stringhashes + blender
   init          guided setup: auto-detect, confirm bring-your-own paths, write the config (Enter-to-accept)
   fetch-sdk     download EA's OFFICIAL KW Mod SDK schema (pinned commit) -> schemas/kw/xsd/, verify vs baseline
   detect        auto-discover this machine's KW install / prefix / mods / SDK and write the config
@@ -6131,6 +6132,191 @@ def cmd_init(args) -> int:
     return 0
 
 
+# --- openwrath setup: zero -> ready, one guided command ----------------------------------
+# The newcomer's front door. A first-time user otherwise faces ~a dozen terminal steps (build the
+# C# solution, then init / fetch-sdk / extract-manifests / gen-stringhashes / blender install) before
+# they ever see a result — the point at which most people bounce. `setup` runs that whole chain for
+# them, with prereq diagnostics and the known-trap fixes, and ends in a readiness report + a first-mod
+# nudge. It is PURE orchestration over commands that already exist (invariant: convenience wraps the
+# CLI, never replaces it): every step is echoed as the exact `openwrath <cmd>` you could run yourself,
+# each sub-step stays independently runnable, and a failing OPTIONAL step warns and continues while a
+# failing REQUIRED step stops with the fix. Steps that `sys.exit` on error are run as child processes
+# so one failure never aborts the whole flow.
+def cmd_setup(args) -> int:
+    """Zero to ready in one guided command: build -> init -> fetch-sdk -> extract-manifests ->
+    gen-stringhashes -> blender install, then a readiness report + a first-mod nudge."""
+    import shutil
+    import subprocess
+
+    auto = bool(getattr(args, "non_interactive", False) or getattr(args, "yes", False)
+                or not sys.stdin.isatty())
+    repo = openwrath_dir()
+    bab = repo / "Debug" / "BinaryAssetBuilder.dll"
+    self_argv = [sys.executable, str(Path(__file__).resolve())]
+
+    def _tail_flags() -> list[str]:
+        t = []
+        if getattr(args, "verbose", False):
+            t.append("-v")
+        if getattr(args, "no_progress", False):
+            t.append("--no-progress")
+        return t
+
+    def _run_sub(tail: list[str]) -> bool:
+        """Run `openwrath <tail>` as a child process (inherits stdio so prompts + the progress bar show
+        live). Echo the exact command first, so the flow stays transparent and reproducible by hand."""
+        print(f"   $ openwrath {' '.join(tail)}")
+        try:
+            return subprocess.run(self_argv + tail + _tail_flags()).returncode == 0
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            print(f"   ! could not launch `openwrath {' '.join(tail)}`: {exc}")
+            return False
+
+    total = 6
+
+    def _step(n: int, title: str, note: str = "") -> None:
+        print(f"[{n}/{total}] {title}")
+        if note:
+            print(f"      {note}")
+
+    # --- prerequisites: diagnose, don't block what can still run -----------------------------
+    print("openwrath setup — zero to ready\n")
+    dotnet_ok = shutil.which("dotnet") is not None
+    git_ok = shutil.which("git") is not None
+    py_ok = sys.version_info >= (3, 11)
+    print("prerequisites:")
+    print(f"  [{'ok ' if dotnet_ok else '!! '}] dotnet   "
+          f"{'' if dotnet_ok else '(needed to build + compile — gen-stringhashes / authoring)'}")
+    print(f"  [{'ok ' if git_ok else '!! '}] git      "
+          f"{'' if git_ok else '(needed by fetch-sdk — or `fetch-sdk --from <local EA clone>`)'}")
+    print(f"  [{'ok ' if py_ok else '!! '}] python   {sys.version.split()[0]}"
+          f"{'' if py_ok else '  (need >= 3.11)'}")
+    if not dotnet_ok:
+        print("\n  -> install .NET SDK 8 (the portable installer works well):")
+        print("       curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0")
+        print("       (a script-installed runtime also needs libicu: `sudo apt install libicu-dev`)")
+    print()
+
+    # --- dry run: show the plan, touch nothing -----------------------------------------------
+    if getattr(args, "dry_run", False):
+        skip_sh = getattr(args, "skip_stringhashes", False) or getattr(args, "quick", False)
+        build = ("skip (--no-build)" if getattr(args, "no_build", False)
+                 else "already built" if bab.exists()
+                 else "cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64")
+        print("plan (dry run — nothing is executed, no config is written):\n")
+        print(f"  [1/6] build toolchain : {build}")
+        print(f"  [2/6] detect + config : openwrath init{' -y' if auto else ''}")
+        print(f"  [3/6] fetch schema    : openwrath fetch-sdk{' --with-xml' if getattr(args, 'with_xml', False) else ''}")
+        print("  [4/6] base manifests  : openwrath extract-manifests")
+        print(f"  [5/6] string hashes   : {'skip (--quick/--skip-stringhashes)' if skip_sh else 'openwrath gen-stringhashes'}")
+        print(f"  [6/6] blender add-on  : {'skip (--skip-blender)' if getattr(args, 'skip_blender', False) else 'openwrath blender install'}")
+        print("\n  re-run without --dry-run to execute.")
+        return 0
+
+    # 1. build the toolchain (skip if already built) ------------------------------------------
+    _step(1, "Build the toolchain", "the C# compiler + decompiler (.NET 8)")
+    if getattr(args, "no_build", False):
+        print("      (--no-build: skipping)")
+    elif bab.exists():
+        print("      \u2713 already built")
+    elif not dotnet_ok:
+        print("      \u26a0 dotnet not found — cannot build; skipping (see the prerequisite hint above)")
+    else:
+        build_cmd = ["dotnet", "build", "BinaryAssetBuilder.sln", "-c", "Debug", "-p:Platform=x64"]
+        print(f"      $ (cd source && {' '.join(build_cmd)})")
+        r = subprocess.run(build_cmd, cwd=repo / "source", env=_dotnet_env())
+        if r.returncode == 0 and bab.exists():
+            print("      \u2713 built")
+        else:
+            print("      \u2717 build failed. Common fixes:")
+            print("          - missing libicu:   sudo apt install libicu-dev   (.NET aborts at startup without it)")
+            print("          - newer .NET major:  setup already sets DOTNET_ROLL_FORWARD=LatestMajor; if it still")
+            print("            fails, install the 8.0 SDK channel (see the prerequisite hint above)")
+    print()
+
+    # 2. init — detect the game + write config (REQUIRED: every later step reads it) -----------
+    _step(2, "Detect your game + write config", "finds your install / Proton prefix / mods dir")
+    init_tail = ["init"] + (["-y"] if auto else [])
+    if not _run_sub(init_tail):
+        print("\n   \u2717 `init` failed — this is required (every later step reads the config).")
+        print("     Fix the paths it reported (see SETUP.md), then re-run `openwrath setup`.")
+        return 1
+    print()
+
+    # 3. fetch-sdk — EA's official schema (skip when already present; fetch-sdk refuses to clobber,
+    #    which would otherwise read as a false "did not complete") -------------------------------
+    _step(3, "Fetch EA's official KW schema", "pinned commit, verified vs inputs.sha256")
+    want_xml = getattr(args, "with_xml", False)
+    schema_here = repo / "schemas" / "kw" / "xsd" / "CnC3Types.xsd"
+    cfg_schema = read_config().get("schema")
+    schema_present = schema_here.exists() or bool(cfg_schema and Path(cfg_schema).exists())
+    if schema_present and not want_xml:
+        # fetch-sdk no-clobbers an existing xsd tree, so running it here only yields a misleading
+        # failure. --with-xml is the one reason to still fetch (it pulls the separate authoring tree).
+        print("      \u2713 schema already present — skipping fetch "
+              "(re-fetch + re-verify with `openwrath fetch-sdk --force`)")
+    elif not _run_sub(["fetch-sdk"] + (["--with-xml"] if want_xml else [])):
+        print("\n   \u26a0 `fetch-sdk` did not complete (offline? no git?).")
+        print("     Offline fix: `openwrath fetch-sdk --from <local clone of EA's CnC_Modding_Support>`.")
+    print()
+
+    # 4. extract-manifests — base-stream manifests from the install ---------------------------
+    _step(4, "Extract base-stream manifests", "from your installed game (resolves cross-stream refs)")
+    if not _run_sub(["extract-manifests"]):
+        print("\n   \u26a0 `extract-manifests` did not complete (is the game install detected + complete?).")
+    print()
+
+    # 5. gen-stringhashes — recover id / module-tag names at decompile (the slow step) --------
+    _step(5, "Generate StringHashes.xml", "recovers id/module-tag names when decompiling (the slow step)")
+    if getattr(args, "skip_stringhashes", False) or getattr(args, "quick", False):
+        print("      (skipped — run `openwrath gen-stringhashes` later to generate it)")
+    elif not bab.exists():
+        print("      \u26a0 compiler not built — skipping; run `openwrath gen-stringhashes` after a build")
+    elif not _run_sub(["gen-stringhashes"]):
+        print("\n   \u26a0 `gen-stringhashes` did not complete — decompiles still work, with raw ids for some names.")
+    print()
+
+    # 6. blender install — the optional point-and-click surface -------------------------------
+    _step(6, "Install the Blender add-on", "optional — the point-and-click edit surface")
+    if getattr(args, "skip_blender", False):
+        print("      (skipped)")
+    elif not _run_sub(["blender", "install"]):
+        print("\n   \u26a0 `blender install` did not complete (Blender not found?) — the CLI works without it.")
+    print()
+
+    # --- readiness report + the first-mod nudge ----------------------------------------------
+    print("-" * 64)
+    print("setup summary\n")
+    cmd_show(argparse.Namespace())            # authoritative resolved-config view (flags anything missing)
+    cfg = read_config()
+    core_ok = bool(bab.exists() and cfg.get("schema") and cfg.get("base_manifests"))
+    print("\n" + "-" * 64)
+    if core_ok:
+        print("\u2705 You're ready. Make your first mod:\n")
+        print("  openwrath find Mammoth                            # search installed assets (try any unit)")
+        print("  openwrath inspect <AssetName>                     # print one asset's current values")
+        print("  openwrath mod new my-first-mod                    # scaffold a mod project")
+        print("  openwrath mod add my-first-mod <AssetName>        # pull it in as an editable override")
+        print("  #   ...edit the override XML under the project...")
+        print("  openwrath mod build-local my-first-mod --install  # build + install into the game")
+        print("  openwrath mod activate my-first-mod               # switch the game to your mod")
+        if (repo / "Debug").exists():
+            print("\n  Prefer clicking? Open Blender -> the OpenWrath panel -> search a unit ->")
+            print("  import -> edit -> 'Send to game'. Same loop, no terminal.")
+    else:
+        print("Almost there — finish the piece(s) below, then you're ready:\n")
+        if not bab.exists():
+            print("  - compiler not built -> (cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64)")
+        if not cfg.get("schema"):
+            print("  - schema missing     -> openwrath fetch-sdk")
+        if not cfg.get("base_manifests"):
+            print("  - base manifests     -> openwrath extract-manifests")
+        print("\n  then re-run:  openwrath setup")
+    return 0
+
+
 # --- openwrath fetch-sdk: fetch EA's OFFICIAL KW Mod SDK schema -> place -> verify --------
 # Replaces the single most painful BYO step (hunt down the Mod SDK, copy the xsd tree) with one
 # command: fetch from EA's own public repo at a PINNED commit, place into the gitignored BYO path,
@@ -7805,6 +7991,26 @@ def main() -> int:
                      help="also run `fetch-sdk` first (download EA's official KW schema + verify); "
                           "plain `init` never touches the network")
     ini.set_defaults(func=cmd_init)
+    stp = sub.add_parser("setup", parents=[common],
+                         help="zero-to-ready in one guided command: build + init + fetch-sdk + "
+                              "extract-manifests + gen-stringhashes + blender install")
+    stp.add_argument("-y", "--yes", dest="yes", action="store_true",
+                     help="assume yes — accept detected defaults without prompting")
+    stp.add_argument("--non-interactive", dest="non_interactive", action="store_true",
+                     help="never prompt (CI-safe); same effect as -y")
+    stp.add_argument("--no-build", dest="no_build", action="store_true",
+                     help="don't run `dotnet build` (assume the toolchain is already built)")
+    stp.add_argument("--with-xml", dest="with_xml", action="store_true",
+                     help="also fetch EA's authoring XML tree (needed only to COMPILE the SDK source)")
+    stp.add_argument("--skip-stringhashes", dest="skip_stringhashes", action="store_true",
+                     help="skip the slow StringHashes.xml build (generate it later with `gen-stringhashes`)")
+    stp.add_argument("--quick", dest="quick", action="store_true",
+                     help="fast path — same as --skip-stringhashes")
+    stp.add_argument("--skip-blender", dest="skip_blender", action="store_true",
+                     help="don't install the Blender add-on")
+    stp.add_argument("-n", "--dry-run", dest="dry_run", action="store_true",
+                     help="print the plan and exit — run nothing, write no config")
+    stp.set_defaults(func=cmd_setup)
     fs = sub.add_parser("fetch-sdk", parents=[common],
                         help="download EA's OFFICIAL KW Mod SDK schema (pinned commit) into schemas/kw/xsd/ "
                              "and verify it against the baseline (refuses on drift)")
