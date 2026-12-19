@@ -167,7 +167,7 @@ to match the shipped string-data order). **All 8 instances of the type** now rec
 **`W3DAnimation` (TypeId `0x2448AE30`) round-trips byte-exact against shipped bytes, from the pristine
 (un-widened) schema.** This is the first art-pipeline type to reach the data-type ground-truth bar. The earlier
 result rested on an in-place schema widening (finding
-[0013](../findings/0013-byo-schema-edited-in-place.md)); that was reverted and the binding re-established **in
+[0013](../findings/0013-subagent-modified-byo-ea-schema-in-place.md)); that was reverted and the binding re-established **in
 OpenWrath's own code** (finding
 [0014](../findings/0014-runtime-w3danimation-dispatch-depends-on-schema-stamped-typeid.md)), so the number below
 is earned by the current, BYO-clean pipeline — not by any edit to a bring-your-own file.
@@ -374,12 +374,34 @@ export never sees the decoded XML (the anti-bypass). It reuses `mesh-repack-gate
   full-model imports). **Graph types** (W3DHierarchy / W3DContainer / W3DCollisionBox) use an
   import-time **fingerprint** of their canonical editable state (bones / box transform / membership
   + bindings), recomputed at export (milestone 2.1). A genuine **edit** drops to the **stated tier**
-  — geometry/graph rebuilt from the live datablock (mesh: derived `AABTree`/`Tangents`/`Binormals`
-  dropped; skeleton: lossy, the armature is a reduced visualisation) — *reported*, never byte-exact.
+  — geometry/graph rebuilt from the live datablock — *reported*, never byte-exact.
 - **Bounds (from 0025):** the exporter does not emit the unverified packer paths (half-float / Xenon /
   >2 blend weights); only `static_common` is sampled. Edit detection is exact for an *unmodified*
-  reload (fingerprint bit-exact by construction); the edited-graph *reconstruction* is stated-tier
-  and bounded (skeleton rotation lossy; deep structural container edits not reconstructed).
+  reload (fingerprint bit-exact by construction). New/authored geometry has no shipped byte oracle and
+  stays **stated-tier** (§4), never reported byte-exact.
+
+**The edit tier matured well past 0028 (findings 0033–0049; Blender editing-tier status refreshed
+2026-12-19 — the byte-exact measurements above are unchanged).** Everything here is **stated-tier, never
+byte-exact** (an edit has no shipped oracle), each guarded by its own self-consistency gate, several proven
+in-game on retail 1.3:
+
+- **Edited meshes are channel-complete.** Triangle normals / dist, n-gon handling, UV seams, stale
+  bounding box, multiple UV layers, and `>2` bone influences are all carried faithfully — and
+  `Tangents`/`Binormals` are **carried by source vertex, not dropped or synthesised** — with a rich
+  fixture + schema-order assertion in the gate ([0033](../findings/0033-blender-edited-mesh-export-drops-normals-on-blender-5x.md)/[0037](../findings/0037-blender-edited-mesh-export-collapses-uv-seams.md)/[0038](../findings/0038-blender-edited-mesh-export-stale-bounding-box.md)/[0039](../findings/0039-blender-edited-mesh-feature-complete-gate-plus-multi-uv-and-over2-influence-fixes.md)).
+  An edited mesh is **proven in-game** ([0034](../findings/0034-mesh-edit-to-in-game-proven-stated-tier.md)).
+- **Skeleton (W3DHierarchy) editing is faithful — not a "reduced visualisation".** Bone-roll is preserved
+  ([0040](../findings/0040-blender-edited-skeleton-export-drops-bone-roll.md)); the mesh follows a posed /
+  edited skeleton (skinned via an Armature modifier, rigid via bone-parent —
+  [0044](../findings/0044-blender-mesh-skeleton-coupling-mesh-follows-the-posed-skeleton.md)); rename /
+  reparent are faithful and a pose **bakes** into the exported rest skeleton
+  ([0045](../findings/0045-blender-skeleton-structural-edits-rename-reparent-faithful-add-remove-loud.md)/[0046](../findings/0046-blender-pose-driven-skeleton-editing-the-pose-bakes-into-the-exported-skeleton.md));
+  add / remove / reorder renumber pivots and remap every container `BoneIndex` + skin bone id through one
+  authority, refusing loudly only where a removed bone is still bound
+  ([0047](../findings/0047-blender-skeleton-reference-ripple-add-remove-reorder-renumber-pivots-and-remap-every-reference.md)).
+- **Proven in-game (Phase 3).** A Blender-edited **skinned** mesh (resized via whole-model uniform scale)
+  and a **brand-new authored** mesh both load and render correctly in retail 1.3
+  ([0048](../findings/0048-skinned-mesh-edit-proven-in-game-whole-model-uniform-scale.md)/[0049](../findings/0049-new-mesh-authoring-proven-in-game-rigid-and-skinned-plus-appearance-control.md)).
 
 ## Blender viewer (stated tier — NOT byte-exact)
 
