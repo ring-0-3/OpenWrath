@@ -1,12 +1,49 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="OpenWrath — native-Linux Kane's Wrath modding, byte-exact and proven in-game" width="100%">
+</p>
+
 # OpenWrath
 
-A **native-Linux, open modding toolchain for Command & Conquer 3: Kane's Wrath** (the SAGE engine) — a
-byte-faithful asset **compiler** and a lossless **decompiler**, plus the stream/archive utilities needed to
-build a mod end to end. No Wine, no Windows VM — and Windows users run the same native-Linux toolchain under
-WSL (see **[docs/tutorials/setup-windows-wsl.md](docs/tutorials/setup-windows-wsl.md)**).
+**Mod *Command & Conquer 3: Kane's Wrath* on Linux — natively, with tools that prove they're correct.**
 
-The point is to make working with Kane's Wrath's data open, native, reproducible, and **learnable** —
-tools that come with their own proof that they work, and docs that explain the format.
+![License: MIT](https://img.shields.io/badge/License-MIT-green)
+![Platform: Linux | WSL](https://img.shields.io/badge/Platform-Linux%20%7C%20WSL-blue)
+![Runtime: no .NET needed](https://img.shields.io/badge/Prebuilt-no%20.NET%20needed-informational)
+![Correctness: byte-exact vs EA](https://img.shields.io/badge/Correctness-byte--exact%20vs%20EA-brightgreen)
+
+OpenWrath is an open toolchain for modding *Kane's Wrath* (the SAGE engine) on Linux: a byte-faithful asset
+**compiler**, a lossless **decompiler**, the archive/stream tools, a config-driven `openwrath` CLI, and a
+Blender add-on. **No Wine, no Windows VM** — and Windows users run the exact same toolchain under WSL. It ships
+**no game content**; you bring your own legally-owned copy of the game and EA's official Mod SDK.
+
+The goal is to make working with Kane's Wrath's data **open, native, reproducible, and learnable** — tools that
+come with their own proof that they work.
+
+## Get started in a minute
+
+No .NET and no building required — grab the prebuilt release, point it at your game, and go. All you need is
+**Python ≥ 3.11** and your own installed copy of Kane's Wrath.
+
+```bash
+# download the self-contained release from the GitHub Releases page, then:
+tar xzf openwrath-1.0.0-linux-x64.tar.gz && cd openwrath-1.0.0-linux-x64
+export PATH="$PWD/modkit:$PATH"
+openwrath setup          # detects your game, fetches EA's schema, extracts manifests — zero to ready
+openwrath show           # confirm everything resolved
+```
+
+→ **[Make your first mod](docs/tutorials/author-a-mod-on-wsl.md)** · prefer to build from source, or on
+Windows? Full setup is in **[SETUP.md](SETUP.md)** (and the **[Windows/WSL guide](docs/tutorials/setup-windows-wsl.md)**).
+
+## What you can do
+
+- **Compile & decompile** SAGE asset streams losslessly — authoring XML ⇄ the game's binary format.
+- **Browse the game's art** — `openwrath ui-gallery` pulls the UI/menu images out to a browsable contact sheet.
+- **Edit models & textures in Blender** and get them into the game — a Blender-painted skin or an edited mesh,
+  confirmed in-game on retail 1.3.
+- **Make loadable mods** that override base gameplay, built and installed locally with `openwrath mod`.
+- **Trust what you run** — a prebuilt binary that needs no .NET, with a reproducible build and a published
+  security profile (the engine makes no network connections).
 
 ## What's here
 
@@ -15,14 +52,22 @@ tools that come with their own proof that they work, and docs that explain the f
 | **`BinaryAssetBuilder`** (compiler) | authoring XML → compiled SAGE asset streams, byte-faithful to EA's output. A Linux port of [Qibbi/BinaryAssetBuilder](https://github.com/Qibbi/BinaryAssetBuilder). |
 | **`bab-decompile`** (decompiler) | compiled asset streams → authoring XML. The structural *inverse* of the compiler, so its output recompiles **byte-identically**. |
 | **`pytools/`** | BIG4 archive pack/extract, RefPack (de)compression, and stream/manifest inspect + splice utilities — the rest of the mod pipeline. |
-| **`modkit/`** | `openwrath` — a config-driven developer CLI that drives the whole pipeline: set up (`detect`/`init`, `fetch-sdk` — one-command fetch of EA's *official* KW Mod SDK schema, pinned + verified vs `inputs.sha256`; `extract-manifests`), explore (`trace`/`uses`, `ui-gallery` — extract the game's UI art to a browsable contact sheet), author (`mod new`/`add`, `mod check`), build & install (`mod bake`, `mod build-local`, `mod package`), toggle (`mod activate`/`deactivate`), and **edit unit textures** (`texture override`/`encode` → record overlay → in-game). Ships no game data. |
+| **`modkit/`** | `openwrath` — a config-driven CLI that drives the whole pipeline: set up (`detect`/`init`, `fetch-sdk`, `extract-manifests`), explore (`trace`/`uses`, `ui-gallery`), author (`mod new`/`add`/`check`), build & install (`mod bake`/`build-local`/`package`), toggle (`mod activate`/`deactivate`), and **edit unit textures** (`texture override`/`encode`). Ships no game data. |
 | **`blender/`** | A Blender add-on — a *thin front-end to the CLI* (no forked format logic). Import a shipped W3D model, see its real textures, edit it, and **export it back byte-exact** (unmodified) or stated-tier (edited). `openwrath blender install` / `model` / `view`. |
-| **`tools/`** | `roundtrip.sh` / `corpus-roundtrip.sh` (the correctness gate), `mesh-repack-gate.sh` + `blender-roundtrip-gate.sh` (the Blender byte-exact gates), `verify-inputs.py` (bring-your-own input-integrity preflight — refuses the gate on drifted inputs), `dev-env.sh` (one-command dev setup), `kw-compile.sh`, plus the release tooling — `build-release.sh` (self-contained prebuilt build), `verify-release.sh` (byte-exact + no-.NET gate), and `audit-runtime.sh` (redacted runtime security profile). |
+| **`tools/`** | `roundtrip.sh` / `corpus-roundtrip.sh` (the correctness gate), the Blender byte-exact gates, `verify-inputs.py` (input-integrity preflight), and the release tooling — `build-release.sh` (self-contained prebuilt build), `verify-release.sh` (byte-exact + no-.NET gate), `audit-runtime.sh` (redacted runtime security profile). |
 
 ## Reliability is measured, not claimed
 
-Correctness here is a *decidable property*, not a promise. `tools/roundtrip.sh` has two modes, and the project
-is careful not to conflate them:
+Correctness here is a **decidable property, not a promise.** The authority is EA's actual shipped bytes: a change
+is correct *only if* the asset round-trips **byte-exact** against the game's own data (`tools/roundtrip.sh`).
+OpenWrath reproduces shipped bytes for the gameplay data types **and** the whole W3D art pipeline + particles +
+textures — and where it *can't* be exact (brand-new content, EA's lossy compressors), it says so plainly rather
+than pretend. Claims are tiered and never conflated: byte-exact where proven, honestly bucketed otherwise.
+
+<details>
+<summary><b>The numbers — sampled, honestly bucketed (click to expand)</b></summary>
+
+`tools/roundtrip.sh` has two modes, and the project is careful not to conflate them:
 
 - **Closed-loop (lossless):** decompile an asset, recompile it, and assert the bytes are **identical** to what
   our compiler produced. Proves the decompiler is a faithful inverse of the compiler. Verified e.g.
@@ -36,73 +81,39 @@ is careful not to conflate them:
   known-lossy reference; one type (Road) has no instances in the sampled streams to measure. The honest, per-type
   matrix — with the exact instances sampled — is in **[docs/reference/COVERAGE.md](docs/reference/COVERAGE.md)**.
 
-Beyond the gameplay data types, the **art / content pipeline** now reproduces the whole **W3D model graph**
-byte-exact vs shipped bytes — **`W3DAnimation`** (seed-7 **125/125**, every channel codec), **`W3DMesh`**
-(**300/300**), and the connective tissue **`W3DContainer` / `W3DHierarchy` / `W3DCollisionBox`** (**150/150** each)
-— plus **particles** (**`FXParticleSystemTemplate`**, **150/150** + all 35 null-module edge cases) and the
+Beyond the gameplay data types, the **art / content pipeline** reproduces the whole **W3D model graph** byte-exact
+vs shipped bytes — **`W3DAnimation`** (seed-7 **125/125**, every channel codec), **`W3DMesh`** (**300/300**), and
+the connective tissue **`W3DContainer` / `W3DHierarchy` / `W3DCollisionBox`** (**150/150** each) — plus
+**particles** (**`FXParticleSystemTemplate`**, **150/150** + all 35 null-module edge cases) and the
 **texture-pillar** records: the UI atlases (**`PackedTextureImage`** / **`OnDemandTextureImage`**, whole-stream
 **870/870** and **123/123**) and the texture records themselves (**`Texture`** / **`OnDemandTexture`**, whole-stream
 **1575/1575** and **123/123** — the shipped DDS payload passed through verbatim). Where an asset ships in a lossy
 *compiled* form (animation's time-coded / adaptive-delta channels, the mesh's packed vertex buffer, a texture's
 DXT-compressed DDS), OpenWrath **passes those bytes through** in their shipped form rather than re-encoding
-— byte-exact where a re-encoder never could be. (Sample-verified against shipped `static_common`, honestly bucketed
-— see COVERAGE.)
+— byte-exact where a re-encoder never could be. (Sample-verified against shipped `static_common`, honestly
+bucketed — see COVERAGE.)
 
 Because those texture records round-trip, you can also just **pull the game's UI art out to look at it**:
 `openwrath ui-gallery` decompiles the menu / multiplayer streams' image records to DDS + PNG and emits a browsable
 `index.html` contact sheet — no game running, no EA bytes redistributed. See the
 **[extract-UI-assets tutorial](docs/tutorials/extract-ui-menu-assets.md)**.
 
-**You can edit models and textures in Blender — reaching the game, with the oracle kept honest.** A Blender
-add-on (a thin front-end to the CLI, no forked format logic) imports a shipped W3D model with its real textures,
-and **exports it back**. The claim is tiered, never conflated: an *unmodified* model round-trips **byte-exact**
-(proven by `tools/blender-roundtrip-gate.sh` — `decode ∘ Blender save/reload ∘ export ∘ packer == shipped` across
-the whole W3D graph; the packer itself is validated by the re-pack gate, `tools/mesh-repack-gate.sh`), while an
-*edited* model or texture is **stated-tier** ("the game loads + renders it") — new pixels/geometry have no shipped
-bytes to be exact against, so they are never reported byte-exact. Both an edited **texture** and edited **geometry**
-now reach retail 1.3 and are confirmed in-game (stated-tier — the engine loads + renders them, team-colour intact,
-no crash), delivered as a `Texture` / `W3DMesh` **record overlay** — EA's own method — via `openwrath texture
-override` or the Blender *Export OpenWrath Asset* path → `mod build-local` → `mod activate` (a Blender-painted skin
-and an edge-loop-edited chassis mesh on the Nod Redeemer, findings
+**You can edit models and textures in Blender — reaching the game, with the oracle kept honest.** The add-on
+imports a shipped W3D model with its real textures and **exports it back**. The claim is tiered: an *unmodified*
+model round-trips **byte-exact** (proven by `tools/blender-roundtrip-gate.sh`; the packer itself is validated by
+`tools/mesh-repack-gate.sh`), while an *edited* model or texture is **stated-tier** ("the game loads + renders it")
+— new pixels/geometry have no shipped bytes to be exact against, so they are never reported byte-exact. Both an
+edited **texture** and edited **geometry** reach retail 1.3 and are confirmed in-game (team-colour intact, no
+crash), delivered as a `Texture` / `W3DMesh` **record overlay** — EA's own method (findings
 [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md) /
-[0034](docs/findings/0034-mesh-edit-to-in-game-proven-stated-tier.md)). The **skeleton** (`W3DHierarchy`) is one
-tier back: its no-op round-trip is now faithful to float32 with a loud per-pivot gate (finding
-[0040](docs/findings/0040-blender-edited-skeleton-export-drops-bone-roll.md)), but *real* bone edits and the
-in-game skinned result are still open follow-ons. See the
+[0034](docs/findings/0034-mesh-edit-to-in-game-proven-stated-tier.md)). See the
 **[edit-a-unit-texture tutorial](docs/tutorials/edit-a-unit-texture-in-blender.md)**.
 
 **Inputs are verified too, not just outputs.** A committable `inputs.sha256` baseline + a `verify-inputs`
-preflight make the round-trip gate **refuse to run on a drifted bring-your-own input**, so a "verified" result
-can never silently rest on a mutated schema or stream. The frontier now is **new-content authoring** (new
-meshes/units — on the verified packer; new textures/audio — a stated weaker tier, since EA's compressors can't be
-bit-reproduced) and **wider per-type coverage**. See **[ROADMAP.md](ROADMAP.md)** for what's done and planned
-(incl. the content pipeline, Nix packaging, and docs/tutorials).
-
-## Quick start
-
-This repo ships **only code** — no EA game content. You supply the schemas / SDK XML / game data yourself via
-your own legally-owned game install and EA's official Mod SDK. The primary interface is the **`openwrath` CLI**;
-see **[SETUP.md](SETUP.md)** for the full, reproducible setup (and **[docs/tutorials/setup-windows-wsl.md](docs/tutorials/setup-windows-wsl.md)**
-if you're on Windows). A **prebuilt, self-contained release** (runs with no .NET install) is on the project's
-GitHub **Releases** page; or build from source. The short version:
-
-```bash
-# Prebuilt (no .NET, no build): download the self-contained release and extract it —
-#   tar xzf openwrath-1.0.0-linux-x64.tar.gz && cd openwrath-1.0.0-linux-x64
-# Or from source: build the toolchain (.NET 8 SDK; see SETUP.md) —
-#   cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64 && cd ..
-
-export PATH="$PWD/modkit:$PATH"   # put the CLI on PATH
-openwrath setup              # zero -> ready: builds if needed, then init + fetch-sdk + extract-manifests
-openwrath show               # print the resolved config and flag anything still missing
-
-# then do something:
-openwrath ui-gallery         # extract the UI art to a browsable contact sheet
-openwrath inspect GDIMARV    # decompile + print one asset from the shipped stream
-```
-
-The raw `dotnet`-level compiler/decompiler and the byte-exact round-trip gate live underneath the CLI and are
-kept for contributors — see SETUP.md's *Lower level* section.
+preflight make the round-trip gate **refuse to run on a drifted bring-your-own input**, so a "verified" result can
+never silently rest on a mutated schema or stream. The frontier now is **new-content authoring** and **wider
+per-type coverage** — see **[ROADMAP.md](ROADMAP.md)**.
+</details>
 
 ## License, attribution, and provenance
 

@@ -1,15 +1,21 @@
-# Setup — building and running the toolchain
+# Setup — getting OpenWrath running
 
-This repository ships **only our MIT-licensed code** (a Linux-native SAGE/Kane's Wrath asset **compiler**,
-a lossless **decompiler**, the archive/stream tools, and the `openwrath` modding CLI). It contains **no EA
-game content and no SDK schemas** — you supply those from your own legally-owned game install and EA's
-official Kane's Wrath Mod SDK. This page explains exactly what to provide and how to point the tools at it,
-so anyone (including us) can reproduce a working setup from scratch.
+**New here? The one thing to know:** OpenWrath ships only code — no game files — so you point it at your own
+legally-owned copy of Kane's Wrath and EA's official Mod SDK, and `openwrath setup` wires everything together
+for you. If a term on this page is unfamiliar (*base manifests*, *StringHashes*, *schema*…), feel free to skip
+past it — `setup` fetches and places all of it automatically; the explanations are here for when you want them.
+
+**Two ways to run it:**
+
+- **Prebuilt (easiest).** Download the self-contained release — **no .NET, no building**. You need only
+  **Python ≥ 3.11** and your installed game. Jump to [§1](#1-quick-start--the-openwrath-cli).
+- **From source.** Clone and build with the **.NET 8 SDK** — for contributors, or to produce your own binary.
+  See [Prerequisites](#2-prerequisites) and [Build](#4-build).
 
 The primary interface is the **`openwrath` CLI** (`modkit/openwrath`): it detects your install, fetches and
-verifies the schema, extracts the base manifests, and drives inspect / mod / Blender / texture flows. The
-raw `dotnet`-level compiler/decompiler and the byte-exact round-trip gate live underneath it and are kept
-for contributors — see [Lower level](#6-lower-level--contributor-raw-compile-decompile-and-the-correctness-gate).
+verifies the schema, extracts the base manifests, and drives the inspect / mod / Blender / texture flows. The
+raw `dotnet`-level compiler/decompiler and the correctness gate sit underneath it, for contributors — see
+[Lower level](#6-lower-level--contributor-raw-compile-decompile-and-the-correctness-gate).
 
 > **Windows users:** everything runs under WSL exactly like native Linux. Follow
 > **[docs/tutorials/setup-windows-wsl.md](docs/tutorials/setup-windows-wsl.md)** (the .NET SDK / `libicu` /
@@ -19,10 +25,26 @@ for contributors — see [Lower level](#6-lower-level--contributor-raw-compile-d
 
 ## 1. Quick start — the `openwrath` CLI
 
-**The one-command path (recommended).** After cloning, put the CLI on your PATH and run `setup`: it
-builds the toolchain, detects your game, fetches + verifies EA's schema, extracts the base manifests,
-generates StringHashes, and installs the Blender add-on — one guided pass, zero to ready. Preview it
-first with `--dry-run` (runs nothing, writes no config):
+New here? The fastest way in needs **no .NET and no building** — just the prebuilt release, **Python ≥ 3.11**,
+and your own installed, legally-owned copy of Kane's Wrath.
+
+**Fastest start — the prebuilt release (no .NET, no build).** Download the self-contained bundle from the
+project's GitHub **Releases** page, extract it, and run `setup`:
+
+```bash
+tar xzf openwrath-1.0.0-linux-x64.tar.gz && cd openwrath-1.0.0-linux-x64
+export PATH="$PWD/modkit:$PATH"      # put the CLI on your PATH (or call it as ./modkit/openwrath)
+openwrath setup                      # detect your game, fetch EA's schema, extract manifests — zero to ready
+openwrath show                       # confirm everything resolved (it flags anything still missing)
+```
+
+Then go make something: **[author your first mod](docs/tutorials/author-a-mod-on-wsl.md)**. That's the whole
+happy path — the rest of this page is detail you can reach for when you need it.
+
+**From a source checkout (for building / contributing).** If you cloned the repo instead, `openwrath setup`
+builds the toolchain first (needs the .NET 8 SDK — see [Prerequisites](#2-prerequisites)), then runs the same
+zero-to-ready pass: detect your game, fetch + verify EA's schema, extract the base manifests, generate
+StringHashes, install the Blender add-on. Preview it with `--dry-run` (runs nothing, writes no config):
 
 ```bash
 export PATH="$PWD/modkit:$PATH"      # or call the CLI as ./modkit/openwrath
@@ -74,7 +96,7 @@ below is BYO and is recorded there.
   ```
   On the script-installed runtime you also need **`libicu`** (`sudo apt install libicu-dev` on Debian/Ubuntu),
   or .NET aborts at startup. If your installed .NET *major* is newer than 8 (e.g. .NET 10), run with
-  `DOTNET_ROLL_FORWARD=LatestMajor` (shown in [Build](#3-build)) — no downgrade needed.
+  `DOTNET_ROLL_FORWARD=LatestMajor` (shown in [Build](#4-build)) — no downgrade needed.
 - **python3 ≥ 3.11.** The `openwrath` CLI is Python and uses `tomllib` (stdlib since 3.11).
 
 Check: `dotnet --version` and `python3 --version`.
