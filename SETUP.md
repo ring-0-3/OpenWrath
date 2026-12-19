@@ -136,6 +136,16 @@ dotnet build bab-decompile/bab-decompile.csproj            -c Debug -p:Platform=
 
 Outputs land in `source/Debug/` (`BinaryAssetBuilder.dll`, `bab-decompile.dll`, …).
 
+### Prebuilt / self-contained (no .NET needed to run)
+
+Prefer not to install the .NET SDK at all? `tools/build-release.sh [rid] [version]` publishes a
+**self-contained** bundle — the compiler + decompiler with the .NET runtime bundled in, so it runs with **no
+.NET install** (and, via invariant globalization, no `libicu` either; only Python ≥3.11 to run the CLI). A
+prebuilt release is on the project's GitHub **Releases** page. Verify any bundle is byte-exact *and*
+self-contained with `tools/verify-release.sh <engine-dir>`. How the binary is generated and reproduced
+bit-for-bit: **[docs/release/PROVENANCE.md](docs/release/PROVENANCE.md)**; what it does over the network and on
+disk: **[docs/release/SECURITY.md](docs/release/SECURITY.md)**.
+
 If your installed .NET major is newer than the target, prefix runtime commands with:
 ```bash
 export DOTNET_ROLL_FORWARD=LatestMajor DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1

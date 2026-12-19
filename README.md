@@ -17,7 +17,7 @@ tools that come with their own proof that they work, and docs that explain the f
 | **`pytools/`** | BIG4 archive pack/extract, RefPack (de)compression, and stream/manifest inspect + splice utilities — the rest of the mod pipeline. |
 | **`modkit/`** | `openwrath` — a config-driven developer CLI that drives the whole pipeline: set up (`detect`/`init`, `fetch-sdk` — one-command fetch of EA's *official* KW Mod SDK schema, pinned + verified vs `inputs.sha256`; `extract-manifests`), explore (`trace`/`uses`, `ui-gallery` — extract the game's UI art to a browsable contact sheet), author (`mod new`/`add`, `mod check`), build & install (`mod bake`, `mod build-local`, `mod package`), toggle (`mod activate`/`deactivate`), and **edit unit textures** (`texture override`/`encode` → record overlay → in-game). Ships no game data. |
 | **`blender/`** | A Blender add-on — a *thin front-end to the CLI* (no forked format logic). Import a shipped W3D model, see its real textures, edit it, and **export it back byte-exact** (unmodified) or stated-tier (edited). `openwrath blender install` / `model` / `view`. |
-| **`tools/`** | `roundtrip.sh` / `corpus-roundtrip.sh` (the correctness gate), `mesh-repack-gate.sh` + `blender-roundtrip-gate.sh` (the Blender byte-exact gates), `verify-inputs.py` (bring-your-own input-integrity preflight — refuses the gate on drifted inputs), `dev-env.sh` (one-command dev setup), `kw-compile.sh`. |
+| **`tools/`** | `roundtrip.sh` / `corpus-roundtrip.sh` (the correctness gate), `mesh-repack-gate.sh` + `blender-roundtrip-gate.sh` (the Blender byte-exact gates), `verify-inputs.py` (bring-your-own input-integrity preflight — refuses the gate on drifted inputs), `dev-env.sh` (one-command dev setup), `kw-compile.sh`, plus the release tooling — `build-release.sh` (self-contained prebuilt build), `verify-release.sh` (byte-exact + no-.NET gate), and `audit-runtime.sh` (redacted runtime security profile). |
 
 ## Reliability is measured, not claimed
 
@@ -83,16 +83,17 @@ bit-reproduced) and **wider per-type coverage**. See **[ROADMAP.md](ROADMAP.md)*
 This repo ships **only code** — no EA game content. You supply the schemas / SDK XML / game data yourself via
 your own legally-owned game install and EA's official Mod SDK. The primary interface is the **`openwrath` CLI**;
 see **[SETUP.md](SETUP.md)** for the full, reproducible setup (and **[docs/tutorials/setup-windows-wsl.md](docs/tutorials/setup-windows-wsl.md)**
-if you're on Windows). The short version:
+if you're on Windows). A **prebuilt, self-contained release** (runs with no .NET install) is on the project's
+GitHub **Releases** page; or build from source. The short version:
 
 ```bash
-# build the toolchain (.NET 8; see SETUP.md for prerequisites) and put the CLI on PATH
-cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64 && cd ..
-export PATH="$PWD/modkit:$PATH"
+# Prebuilt (no .NET, no build): download the self-contained release and extract it —
+#   tar xzf openwrath-1.0.0-linux-x64.tar.gz && cd openwrath-1.0.0-linux-x64
+# Or from source: build the toolchain (.NET 8 SDK; see SETUP.md) —
+#   cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64 && cd ..
 
-openwrath init               # detect your game + write config (confirms your BYO paths)
-openwrath fetch-sdk          # fetch EA's OFFICIAL schema (pinned commit, verified vs inputs.sha256)
-openwrath extract-manifests  # decompress the base-stream manifests from your installed game
+export PATH="$PWD/modkit:$PATH"   # put the CLI on PATH
+openwrath setup              # zero -> ready: builds if needed, then init + fetch-sdk + extract-manifests
 openwrath show               # print the resolved config and flag anything still missing
 
 # then do something:
@@ -113,6 +114,14 @@ targets you bring yourself.
 This toolchain was built with **AI assistance**, stated plainly — and backed by the byte-exact test suite above
 so correctness is verified mechanically rather than taken on trust. Audits, scrutiny, and contributions are
 welcome. Full details in **[NOTICE.md](NOTICE.md)**.
+
+**Prebuilt, reproducible, and inspectable.** The toolchain can be built as a **self-contained binary that runs
+with no .NET install** (`tools/build-release.sh`). How that binary is generated — and how to reproduce it
+bit-for-bit and diff the checksums — is in **[docs/release/PROVENANCE.md](docs/release/PROVENANCE.md)**. What it
+does over the network and on disk (the engine makes **no** outbound connections; the one network path is
+`fetch-sdk`'s `git clone` of EA's public repo) is laid out, with commands you can run yourself, in
+**[docs/release/SECURITY.md](docs/release/SECURITY.md)** — and `tools/audit-runtime.sh` regenerates that profile
+from a live, redacted trace.
 
 **Interoperability & third-party mods.** OpenWrath studies file *formats* to build compatible tooling — the
 reverse-engineering-for-interoperability that every format tool and emulator relies on. Where it learns from

@@ -31,6 +31,10 @@ STAGE="$OUT/openwrath-$VERSION-$RID"
 ENGINE="$STAGE/engine"
 CONFIG=Debug          # == the KANESWRATH configuration (see the banner above)
 PLATFORM=x64
+# UNVERIFIED=1 marks a bundle that was NOT put through the byte-exact gate (tools/verify-release.sh) on
+# this host — e.g. a cross-built win-x64 we can produce on Linux but cannot run the gate against. It adds
+# a loud marker file, a BUILDINFO line, and an "-unverified" tarball suffix. Honest by default.
+UNVERIFIED="${UNVERIFIED:-}"
 
 command -v dotnet >/dev/null || { echo "error: dotnet SDK not found (need .NET 8+ SDK to BUILD; the result needs no .NET)"; exit 1; }
 
@@ -74,6 +78,8 @@ for dll in BinaryAssetBuilder.XmlCompiler BinaryAssetBuilder.W3XCompiler \
   cp -f "$REPO/$CONFIG/$dll.dll" "$ENGINE/"
 done
 cp -f "$REPO/$CONFIG/BinaryAssetBuilder.cfg" "$ENGINE/"      # the plugin config the host reads from its dir
+# Windows targets: bundle the AudioCompiler's native dep (Windows-only; absent/benign-skip on Linux).
+case "$RID" in win*) [ -f "$REPO/audio.dll" ] && cp -f "$REPO/audio.dll" "$ENGINE/";; esac
 
 echo "[4/5] stage the Python CLI + tools + docs (git-tracked only; zero EA content) ..."
 # Tracked paths, current working-tree content. No source/ (binary release), no BYO xsd (user fetches),
@@ -86,8 +92,23 @@ echo "[4/5] stage the Python CLI + tools + docs (git-tracked only; zero EA conte
 echo "[5/5] checksums + tarball ..."
 ( cd "$ENGINE" && find . -type f | LC_ALL=C sort | xargs sha256sum > "$STAGE/SHA256SUMS.engine" )
 printf '%s\n' "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)  commit" \
-             "$RID  rid" "$(dotnet --version)  dotnet-sdk" "$VERSION  version" > "$STAGE/BUILDINFO.txt"
-TARBALL="$OUT/openwrath-$VERSION-$RID.tar.gz"
+             "$RID  rid" "$(dotnet --version)  dotnet-sdk" "$VERSION  version" \
+             "$([ -n "$UNVERIFIED" ] && echo no || echo 'pending (run tools/verify-release.sh)')  gate-verified-on-build-host" \
+             > "$STAGE/BUILDINFO.txt"
+SUFFIX=""
+if [ -n "$UNVERIFIED" ]; then
+  SUFFIX="-unverified"
+  cat > "$STAGE/UNVERIFIED.txt" <<EOF
+This $RID bundle was BUILT but NOT verified by the byte-exact round-trip gate
+(tools/verify-release.sh) on the build host — that gate needs to RUN the engine,
+and this binary targets a different OS than the one it was built on.
+
+The linux-x64 release IS gate-verified byte-exact. This $RID build is provided
+for convenience and is UNTESTED: verify it yourself on $RID before relying on it —
+  tools/verify-release.sh <this bundle>/engine
+EOF
+fi
+TARBALL="$OUT/openwrath-$VERSION-$RID$SUFFIX.tar.gz"
 tar -C "$OUT" -czf "$TARBALL" "openwrath-$VERSION-$RID"
 ( cd "$OUT" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256" )
 
