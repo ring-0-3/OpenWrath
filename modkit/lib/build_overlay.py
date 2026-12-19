@@ -33,7 +33,16 @@ EO, ES = 48, 44   # v5 linked-manifest header size, entry size
 
 def _load(p):
     d = open(p, "rb").read()
-    return refpack.decompress(d)[0] if refpack.is_refpack(d) else d
+    # is_refpack() keys on byte[1]==0xFB (the shared SSOT, invariant 3). A RAW buffer — e.g. a merged
+    # sparse-overlay output used as the twin's base — can coincidentally carry 0xFB at byte[1] yet NOT be
+    # RefPack. A genuine RefPack stream always decompresses; a raw false-positive overruns, so fall back
+    # to the bytes as-is rather than crash (do not weaken is_refpack).
+    if refpack.is_refpack(d):
+        try:
+            return refpack.decompress(d)[0]
+        except (IndexError, ValueError):
+            pass
+    return d
 
 
 def main():
