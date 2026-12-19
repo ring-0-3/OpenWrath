@@ -981,6 +981,24 @@ def ensure_stream_cache(big: Path, stream: str, label: str,
     return d, False
 
 
+def _engine_launcher(tool: str, cfg: dict | None = None) -> list[str]:
+    """How to run a .NET engine tool ('BinaryAssetBuilder' | 'bab-decompile'): prefer the prebuilt
+    self-contained NATIVE binary under <openwrath>/engine/ (a release — no .NET install needed), else
+    fall back to `dotnet <openwrath>/Debug/<tool>.dll` (a from-source dev build). ONE resolver for
+    every engine invocation (invariant 3), so the prebuilt release and the dev build share one path."""
+    ow = Path((cfg or read_config()).get("openwrath") or openwrath_dir())
+    native = ow / "engine" / tool
+    if native.is_file() and os.access(native, os.X_OK):
+        return [str(native)]
+    return ["dotnet", str(ow / "Debug" / f"{tool}.dll")]
+
+
+def _engine_available(tool: str, cfg: dict | None = None) -> bool:
+    """True when `tool` can run — a prebuilt native binary (engine/) or a built dll (Debug/)."""
+    ow = Path((cfg or read_config()).get("openwrath") or openwrath_dir())
+    return (ow / "engine" / tool).is_file() or (ow / "Debug" / f"{tool}.dll").is_file()
+
+
 def _compile_cmd(cfg: dict, source: Path, outdir: Path) -> list[str]:
     """The .NET compile command for one override/overlay source → a linked `_mod` stream.
 
@@ -988,10 +1006,10 @@ def _compile_cmd(cfg: dict, source: Path, outdir: Path) -> list[str]:
     IMPORT (not an embedded local copy); `-cpf:_mod` gives the output its overlay postfix. Shared
     by `compile_source` (bake), `cmd_mod_package` (overlay), and `cmd_mod_check` (validation) so the
     one compile invocation is defined once (single source of truth)."""
-    bab = Path(cfg["openwrath"]) / "Debug/BinaryAssetBuilder.dll"
     bm = Path(cfg["base_manifests"])
     rm = f'{bm/"global_common_2.manifest"};{bm/"static_common_2.manifest"}'
-    return ["dotnet", str(bab), str(source), f'-dr:{cfg["sdk"]}', f'-data:{cfg["sdk"]}',
+    return _engine_launcher("BinaryAssetBuilder", cfg) + [
+            str(source), f'-dr:{cfg["sdk"]}', f'-data:{cfg["sdk"]}',
             f"-od:{outdir}", f'-sp:{cfg["schema"]}', f'-bps:{bm/"static_common_2.manifest"}',
             f"-rm:{rm}", "-ls:true", "-cpf:_mod", "-sc:false", "-bc:false"]
 
@@ -5424,7 +5442,7 @@ def cmd_inspect(args) -> int:
     dec = Path(tempfile.mkdtemp(prefix="openwrath-inspect-"))
     try:
         rm = f'{Path(bm) / "global_common_2.manifest"};{Path(bm) / "static_common_2.manifest"}'
-        cmd = ["dotnet", str(Path(ow) / "Debug/bab-decompile.dll"), "decompile-stream",
+        cmd = _engine_launcher("bab-decompile", cfg) + ["decompile-stream",
                str(man), "--rm", rm, "--schema", schema, "--only", inst, "--outdir", str(dec)]
         sh = _default_stringhashes(cfg)
         if sh:
@@ -5694,9 +5712,10 @@ def cmd_gen_stringhashes(args) -> int:
         sys.exit(f"error: {', '.join(missing)} not configured (or missing on disk) — run "
                  f"`openwrath init` first (sdk + schema are bring-your-own).")
     ow = cfg.get("openwrath") or str(openwrath_dir())
-    bab = Path(ow) / "Debug/BinaryAssetBuilder.dll"
-    if not bab.exists():
-        sys.exit(f"error: compiler not built — {bab} missing. Build Debug/ first (see SETUP.md).")
+    bab = _engine_launcher("BinaryAssetBuilder", cfg)
+    if not _engine_available("BinaryAssetBuilder", cfg):
+        sys.exit("error: compiler not available — build Debug/ (see SETUP.md), or install a prebuilt "
+                 "release (its engine/ binary).")
 
     src_root = Path(args.source) if args.source else Path(sdk)
     if not src_root.exists():
@@ -5727,7 +5746,7 @@ def cmd_gen_stringhashes(args) -> int:
                 prog.set(i, suffix=src.name)
                 cdir = caches / f"c{i}"
                 # Mirror tools/roundtrip.sh's reference compile, plus -scd to emit the hash table.
-                cmd = ["dotnet", str(bab), str(src), f"-dr:{sdk}", f"-data:{sdk}",
+                cmd = bab + [str(src), f"-dr:{sdk}", f"-data:{sdk}",
                        f"-od:{work / ('od%d' % i)}", f"-sp:{schema}",
                        "-sc:false", "-bc:false", f"-scd:{cdir}"]
                 if rm:
@@ -6203,7 +6222,7 @@ def cmd_setup(args) -> int:
     if getattr(args, "dry_run", False):
         skip_sh = getattr(args, "skip_stringhashes", False) or getattr(args, "quick", False)
         build = ("skip (--no-build)" if getattr(args, "no_build", False)
-                 else "already built" if bab.exists()
+                 else "already present" if _engine_available("BinaryAssetBuilder")
                  else "cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64")
         print("plan (dry run — nothing is executed, no config is written):\n")
         print(f"  [1/6] build toolchain : {build}")
@@ -6219,8 +6238,8 @@ def cmd_setup(args) -> int:
     _step(1, "Build the toolchain", "the C# compiler + decompiler (.NET 8)")
     if getattr(args, "no_build", False):
         print("      (--no-build: skipping)")
-    elif bab.exists():
-        print("      \u2713 already built")
+    elif _engine_available("BinaryAssetBuilder"):
+        print("      \u2713 already present")
     elif not dotnet_ok:
         print("      \u26a0 dotnet not found — cannot build; skipping (see the prerequisite hint above)")
     else:
@@ -6272,8 +6291,8 @@ def cmd_setup(args) -> int:
     _step(5, "Generate StringHashes.xml", "recovers id/module-tag names when decompiling (the slow step)")
     if getattr(args, "skip_stringhashes", False) or getattr(args, "quick", False):
         print("      (skipped — run `openwrath gen-stringhashes` later to generate it)")
-    elif not bab.exists():
-        print("      \u26a0 compiler not built — skipping; run `openwrath gen-stringhashes` after a build")
+    elif not _engine_available("BinaryAssetBuilder"):
+        print("      \u26a0 compiler not available — skipping; run `openwrath gen-stringhashes` after a build")
     elif not _run_sub(["gen-stringhashes"]):
         print("\n   \u26a0 `gen-stringhashes` did not complete — decompiles still work, with raw ids for some names.")
     print()
@@ -6291,7 +6310,7 @@ def cmd_setup(args) -> int:
     print("setup summary\n")
     cmd_show(argparse.Namespace())            # authoritative resolved-config view (flags anything missing)
     cfg = read_config()
-    core_ok = bool(bab.exists() and cfg.get("schema") and cfg.get("base_manifests"))
+    core_ok = bool(_engine_available("BinaryAssetBuilder") and cfg.get("schema") and cfg.get("base_manifests"))
     print("\n" + "-" * 64)
     if core_ok:
         print("\u2705 You're ready. Make your first mod:\n")
@@ -6307,7 +6326,7 @@ def cmd_setup(args) -> int:
             print("  import -> edit -> 'Send to game'. Same loop, no terminal.")
     else:
         print("Almost there — finish the piece(s) below, then you're ready:\n")
-        if not bab.exists():
+        if not _engine_available("BinaryAssetBuilder"):
             print("  - compiler not built -> (cd source && dotnet build BinaryAssetBuilder.sln -c Debug -p:Platform=x64)")
         if not cfg.get("schema"):
             print("  - schema missing     -> openwrath fetch-sdk")
@@ -6729,7 +6748,7 @@ def _decode_model(cfg: dict, container: str, stream: str, no_cache: bool) -> tup
     import shutil
     bcli, wx = _import_addon_cli(cfg)
     ow, bm, schema = _need(cfg, "openwrath", "base_manifests", "schema")
-    bab = ["dotnet", str(Path(ow) / "Debug" / "bab-decompile.dll")]
+    bab = _engine_launcher("bab-decompile", cfg)
     rm = ";".join(str(Path(bm) / f"{n}.manifest")
                   for n in ("global_common_2", "static_common_2", "global_english_2"))
     sh = _default_stringhashes(cfg)
@@ -6931,7 +6950,7 @@ def _decode_texture_record(cfg: dict, name: str, stream: str, no_cache: bool = F
     bcli, wx = _import_addon_cli(cfg)
     dds = _import_addon_dds(cfg)
     ow, bm, schema = _need(cfg, "openwrath", "base_manifests", "schema")
-    bab = ["dotnet", str(Path(ow) / "Debug" / "bab-decompile.dll")]
+    bab = _engine_launcher("bab-decompile", cfg)
     rm = ";".join(str(Path(bm) / f"{n}.manifest")
                   for n in ("global_common_2", "static_common_2", "global_english_2"))
     sh = _default_stringhashes(cfg)

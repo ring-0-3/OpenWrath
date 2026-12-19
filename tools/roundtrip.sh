@@ -27,8 +27,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BAB="$ROOT/Debug/BinaryAssetBuilder.dll"
-DEC="$ROOT/Debug/bab-decompile.dll"
+# Engine override (for verifying a prebuilt self-contained release — tools/verify-release.sh): set
+# BAB/DEC to the engine under test. Default = the from-source Debug build. A `*.dll` runs via `dotnet`;
+# a native self-contained binary (no extension) runs directly, so the gate needs no .NET installed.
+BAB="${BAB:-$ROOT/Debug/BinaryAssetBuilder.dll}"
+DEC="${DEC:-$ROOT/Debug/bab-decompile.dll}"
+babrun(){ case "$BAB" in *.dll) dotnet "$BAB" "$@";; *) "$BAB" "$@";; esac; }
+decrun(){ case "$DEC" in *.dll) dotnet "$DEC" "$@";; *) "$DEC" "$@";; esac; }
 SCHEMA="${KW_SCHEMA:-$ROOT/schemas/kw/xsd/CnC3Types.xsd}"
 DR="${KW_DATAROOT:-$HOME/kw-mod-sdk/KanesWrathXMLFiles}"
 # base-manifests: an explicit env override wins (CI); otherwise the modkit config is the ONE
@@ -76,7 +81,7 @@ if [[ "$MODE" == "binary" ]]; then
 
   echo "[1/3] decompile linked stream: $STREAM_MF${ONLY:+  (--only $ONLY)}"
   mkdir -p "$WORK/dec"
-  dotnet "$DEC" decompile-stream "$STREAM_MF" --rm "$RM" --schema "$SCHEMA" \
+  decrun decompile-stream "$STREAM_MF" --rm "$RM" --schema "$SCHEMA" \
     "${SHARG[@]}" "${ONLYARG[@]}" --outdir "$WORK/dec" >"$WORK/dec.log" 2>&1 || true
   mapfile -t XMLS < <(find "$WORK/dec" -maxdepth 1 -name '*.xml' | sort)
   if [[ ${#XMLS[@]} -eq 0 ]]; then
@@ -90,7 +95,7 @@ if [[ "$MODE" == "binary" ]]; then
     cp "$f" "$WORK/one.xml"
     # Each XML recompiles standalone into its own subdir (so per-asset manifests don't clobber); the
     # comparator globs NEW recursively. References resolve against the base manifests via -rm.
-    ( cd "$WORK" && dotnet "$BAB" "one.xml" -dr:"$WORK" -od:"$NEW/c$c" -sp:"$SCHEMA" -rm:"$RM" \
+    ( cd "$WORK" && babrun "one.xml" -dr:"$WORK" -od:"$NEW/c$c" -sp:"$SCHEMA" -rm:"$RM" \
         -sc:false -bc:false >>"$WORK/comp.log" 2>&1 || true )
     c=$((c+1))
   done
@@ -105,7 +110,7 @@ echo "[1/4] compile reference: $SRC"
 # which the decompiler needs to round-trip module ids. The subsequent StringHashTable-asset compile step is a
 # pre-existing port limitation that exits non-zero AFTER the real assets+manifest are written, so tolerate it
 # and verify the manifest below instead of trusting the exit code.
-dotnet "$BAB" "$SRC" -dr:"$DR" -od:"$REF" -sp:"$SCHEMA" -rm:"$RM" -sc:false -bc:false -scd:"$WORK/cache" >/dev/null 2>&1 || true
+babrun "$SRC" -dr:"$DR" -od:"$REF" -sp:"$SCHEMA" -rm:"$RM" -sc:false -bc:false -scd:"$WORK/cache" >/dev/null 2>&1 || true
 mapfile -t MANIFESTS < <(find "$REF" -name '*.manifest' | sort)
 if [[ ${#MANIFESTS[@]} -eq 0 ]]; then echo "  ERROR: reference compile produced no manifest"; exit 1; fi
 SH="$WORK/cache/StringHashes.xml"
@@ -119,14 +124,14 @@ n=0
 for MF in "${MANIFESTS[@]}"; do
   base="${MF%.manifest}"; ASSETS="$base/assets"
   [[ -d "$ASSETS" ]] || ASSETS="$(dirname "$MF")/assets"
-  dotnet "$DEC" decompile "$MF" --assets "$ASSETS" --combined "$WORK/dec/s$n.xml" --schema "$SCHEMA" --rm "$RM" "${SHARG[@]}" "${ONLYARG[@]}"
+  decrun decompile "$MF" --assets "$ASSETS" --combined "$WORK/dec/s$n.xml" --schema "$SCHEMA" --rm "$RM" "${SHARG[@]}" "${ONLYARG[@]}"
   n=$((n+1))
 done
 
 echo "[3/4] recompile decompiled XML"
 for f in "$WORK"/dec/s*.xml; do
   cp "$f" "$WORK/one.xml"
-  dotnet "$BAB" "one.xml" -dr:"$WORK" -od:"$NEW" -sp:"$SCHEMA" -rm:"$RM" -sc:false -bc:false >/dev/null 2>&1 || true
+  babrun "one.xml" -dr:"$WORK" -od:"$NEW" -sp:"$SCHEMA" -rm:"$RM" -sc:false -bc:false >/dev/null 2>&1 || true
 done
 
 echo "[4/4] compare buffers"

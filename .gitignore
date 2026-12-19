@@ -402,3 +402,12 @@ MigrationBackup/
 /Release/
 # machine-specific dev paths (copy dev-env.local.example -> dev-env.local)
 /tools/dev-env.local
+
+# prebuilt release outputs (tools/build-release.sh)
+/dist/
+/engine/
+
+# docs/release/ is documentation (PROVENANCE, SECURITY), NOT the .NET `[Rr]elease/` build output —
+# the stock build-results pattern above would otherwise swallow it. Keep it tracked.
+!docs/release/
+!docs/release/**
