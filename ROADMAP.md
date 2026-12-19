@@ -138,10 +138,28 @@ strength: finish what's decidable, then validate the keystone, then the frontier
      `STASH_ID` read → empty container; un-remapped reference-bone ghost → skin collapse). Gate 19
      (`test_skeleton_reference_ripple.py`); 19/19 blender; shipped `static_common` round-trip **GREEN** (W3DMesh 40 +
      Hierarchy/CollisionBox/Container 20 each byte-exact) with the change live.
-   - 📋 **Still Phase 3:** an edited model (mesh + structurally-edited skeleton) deforming correctly in retail 1.3,
-     human eyes (no byte oracle). **North star:** import → edit mesh/bones/textures → export a working, correct-looking
-     in-game model.
-8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring**
+   - ✅ **Phase 3 — the North Star REACHED (findings [0048](docs/findings/0048-skinned-mesh-edit-proven-in-game-whole-model-uniform-scale.md) / [0049](docs/findings/0049-new-mesh-authoring-proven-in-game-rigid-and-skinned-plus-appearance-control.md), 2026-12-15, in-game on retail 1.3).**
+     *Import a model, edit it, export a working, correct-looking in-game model* — confirmed by human eyes in the running
+     engine. **(0048)** A **skinned** Nod Raider Buggy (`NU_BUGGY_SKN`, body skinned to 6 bones) edited → exported →
+     overlay → in-game **bigger, correctly lit, deforming correctly** (wheels roll, nothing detaches) at 1.3× then 3×;
+     resizing a rigged unit is a **whole-model uniform scale** (positions ×S, directions/weights untouched —
+     `tools/scale-model.py`). **(0049)** **Entirely new geometry** for an existing unit — a new rigid mesh and a new
+     hand-weighted skinned mesh, authored from scratch → compiled → rendering + deforming in-game, plus the
+     appearance-control recipe. **Stated tier** (human-eyes "loads + renders + deforms correctly", no byte oracle past
+     the re-pack gate), LOCAL-ONLY. Blender-native *rigged* resize still doesn't round-trip (pivots drop bone scale) →
+     the next authoring step.
+   - ✅ **An ENTIRELY NEW buildable unit, authored from scratch, proven in-game (findings [0052](docs/findings/0052-new-gameobject-from-scratch-is-buildable-the-build-menu-forward-ref-crash.md) / [0054](docs/findings/0054-new-units-render-invisible-the-weak-model-reference.md) / [0055](docs/findings/0055-weapon-hardpoints-on-a-skinned-mesh-are-bone-local-plus-the-flame-fx-mechanism.md) / [0051](docs/findings/0051-many-hardpoints-on-one-unit-plus-the-antimask-target-filter-recipe.md), 2026-12-16/17).**
+     Beyond editing shipped units: a brand-new Nod GameObject (a buildable walker) **builds from the War Factory** on
+     retail 1.3 (0052 — wiring it into a build menu surfaced + fixed the build-menu forward-ref *crash*, via the
+     dependencies-first order), **renders** (0054 — a new unit is invisible unless its `<Model>` ref carries the
+     *concrete* `W3DContainer` type; auto-fixed scoped to new inserts only, so EA cross-stream refs stay untouched), and
+     **fires a full loadout from the correct hardpoints** (0055 — fire/launch bones on a skinned mesh take the feature
+     vertex's **bone-local** coord, the flame is a `ParticleSysBone`; 0051 — up to ~19 weapons on one unit, each with an
+     `AntiMask` target filter). **Stated tier** (in-game acceptance), LOCAL-ONLY. New-content authoring has crossed from
+     "planned pillar" to "proven in-game for units, meshes, and weapons"; byte-exact authoring of new *pixels / audio*
+     stays the §4 frontier.
+8. 📋 **Then the big pillars** (each its own effort — choose by goal, not forced order): **new-content authoring** —
+   now proven **in-game (stated tier)** for new units/meshes/weapons (findings 0048/0049/0052/0054/0055); deepen it
    (meshes via the re-pack gate, textures stated-tier, audio); **maps** (greenfield `.map` reader + writer, 96-map
    corpus); **sound** (EALayer3, frontier). (Blender integration's viewer+exporter are now the critical-path item 6.)
    Detail in the Content-pipeline and Platform sections below.
@@ -312,6 +330,14 @@ never report a stated tier as byte-exact ([verification-blind-spots](docs/design
     a conyard-money mod) silently conflicts — only one owns the family — and had to be hand-merged into one project
     (both `<GameObject>` overrides + the weapon) before `build-local`. The merger should do this automatically:
     `openwrath mod merge <modA> <modB> … → one overlay`, with per-asset clash detection.
+    **Progress (finding [0057](docs/findings/0057-merging-onto-the-4k-overlay-and-the-refoffset-loader-bug.md), 2026-12-18):**
+    merging an OpenWrath edit **onto a community sparse overlay** (the R25n 4K addon) is **SOLVED + proven in-game**
+    (Steam/Proton) — a 3×-scaled Raider Buggy rendering in the 4K's remastered skin, both edits live in **one**
+    `static_mod`. It root-caused a loader bug: `linked_stream.load()` bound references by a running cursor, not each
+    entry's `AssetReferenceOffset` — a no-op on manifest-ordered EA data, but it scrambled all 23,132 of the 4K's
+    non-ordered refs (one-site fix; byte-exact preserved on EA, 0/23,132 mismatched on the 4K after round-trip). Still
+    📋: the general `mod merge A B …` + clash detection, and the `build-local` **sparse-merge** path (a complete merged
+    stream is >2 GiB — keep the base max-chunk header, deploy as the sole overlay).
   - ✅ `mod check` — pre-flight validation: dangling references + unknown fields / schema errors with `file:line`,
     plus per-type schema drift vs the target. Runs **automatically before a bake** (`--no-check` to skip).
   - ✅ **stream explorer — DONE (2026-11-27).** **(a) `openwrath streams`** enumerates the stream families across the
@@ -445,6 +471,13 @@ never report a stated tier as byte-exact ([verification-blind-spots](docs/design
     test for "the change shows up"). Interim: the CLI should detect "no `static_mod` overlay (Steam-packaged install?)"
     and say so clearly instead of a cryptic error. (Surfaced 2026-11-30 on a fresh Steam install; texture-edit
     in-game — 0030/0031/0034 — was likewise only ever proven on `Patch103`, so it carries the same caveat.)
+    **Progress (findings [0056](docs/findings/0056-community-and-openwrath-mods-coexist-in-one-skudef-add-config-chain-on-steam.md) / [0057](docs/findings/0057-merging-onto-the-4k-overlay-and-the-refoffset-loader-bug.md), 2026-12-17/18):**
+    on a **Steam/Proton** install that already carries a community `static_mod` overlay (the R25n 4K addon), OpenWrath
+    mods **do** apply in-game — by **merging** the edit into that overlay (0057, proven in-game) and chaining installs
+    via `add-config` (0056; precedence resolved — **first-in-chain wins**; `add-big`/new-content mods coexist freely,
+    while overlay-class mods are single-owner per family → must be merged). So the Steam route now works **when there is
+    an overlay to target**; the remaining gap is the **pure/vanilla Steam** install with *no* `static_mod` overlay
+    (gameplay in `Core/1.2/patch2.big`, nothing to splice) — still the on-box investigation this item describes.
   - ✅ **One-command mod activate/deactivate (finding [0031](docs/findings/0031-convenient-texture-edit-to-in-game-loop.md)).**
     `openwrath mod activate <name>` / `deactivate [<name> | --all]` back up the pristine master SkuDef
     (`.openwrath-orig`), add/remove exactly the mod's `add-config` line, warn on static-overlay mutual exclusivity
@@ -501,6 +534,108 @@ anyone can *check*, not merely trust.
   single-binary and ecosystem-alignment wins concentrate *and* the gate can verify it — while the **Python modkit
   stays** (already cross-platform), with the gate as the contract between them. **Non-goal:** shipping any
   Rust-emitted type the gate has not proven byte-exact. Rust buys a binary and a codebase, never a relaxed oracle.
+
+## Programmable modding environment (Lisp + the behavior layer)
+A **power/depth tier**, not an accessibility layer (the Blender add-on is the on-ramp) — the deliberate *opposite* of
+the "GUI-first, hidden simple mode" non-goal below. The thesis: **a mod becomes a program.** SAGE's asset tree *is* a
+tree, and Lisp is homoiconic (code = tree = data), so one notation edits, queries, and generates the mod. Every item
+here is **📋 vision**, and all rest on one rule that keeps them safe: the layer is **thin** — it emits authoring XML
+through the existing **verified compiler** (and documented scripting interfaces), so correctness is inherited **by
+construction** and the byte-exact gate stays the only oracle. The watch-line (invariant 3): the moment it re-derives
+format knowledge instead of calling the CLI/compiler, it has drifted from *layer* into *fork*.
+- 📋 **Lisp authoring DSL over the asset graph.** Decompiled assets load as s-expressions; the power user gets
+  **bulk & relational edits** ("buff every Nod vehicle 20%", "cost = Σ components ×1.5"), **parametric / generative
+  content** (whole tiers of units/variants from a template), **programmable graph queries** (`trace` / `uses` as
+  code), and a **reusable modding vocabulary** (macros like `(give-flying …)`, `(make-epic …)` — share *transforms*,
+  not just finished mods). The leverage comes from composition; the bespoke logic stays in the verified core.
+- 📋 **The behavior layer — Lisp → Lua (a new pillar; recon-first).** KW exposes a **runtime Lua scripting layer**
+  (confirmed in the SDK: `Game Files/Data/Scripts/scripts.lua` + `scriptevents.xml`, a `SageLuaScriptSection`). The
+  engine fires events (`OnCreated`, `OnDamaged`, `OnBuildingComplete`, …) → named Lua functions → which call back into
+  exposed engine functions (`ObjectHideSubObjectPermanently`, `ObjectBroadcastEventToEnemies`, …). That Lua is
+  repetitive, generated-looking code (a DSL sweet spot) and Lisp → Lua is a natural transpile (Lua is Lisp-ish:
+  first-class functions + tables), so a Lisp behavior DSL could **compile to engine-ready `scripts.lua`**. Discipline:
+  OpenWrath doesn't model this layer yet; whether `scripts.lua` is mod-overridable (loose-file vs. stream) needs the
+  **decidable in-game test** (don't assume — the 0029 class burned us on "loose-file just works"); and authoring Lua
+  is **not engine RE** — it targets a *documented* interface (`scriptevents.xml`, `Documentation/Scripting.html`, the
+  exposed engine functions), squarely in OpenWrath's lane. Start with a **dated recon finding**, not a build (the same
+  rule as the apt-UI pillar).
+- 📋 **One language across data *and* behavior — the unification.** The same Lisp form expresses a unit's stats
+  (→ authoring XML) *and* its behavior (→ Lua) — two engine layers that are otherwise entirely separate formats, under
+  one authoring surface. No existing SAGE tool does this.
+- 📋 **The unified semantic layer — Lisp and a future GUI as two front-ends over it.** The keystone, and how OpenWrath
+  *earns* a GUI without betraying the non-goal below. Factor the model + operations (load the asset graph, query,
+  transform, emit data + Lua) into the shared API; the **Lisp is one front-end, a GUI is another** — both emit through
+  the verified compiler. Building the Lisp first is the point: a DSL *forces* the operation-set to be named cleanly, so
+  it becomes the **executable spec of the modding API** the GUI then stands on. The two become **isomorphic** — a GUI
+  "armor ×1.2" *is* the Lisp `(scale armor 1.2)` — so the GUI **cannot hide capability** (anything it does is
+  expressible in Lisp and vice-versa). That is the clean resolution of *"great docs over a hidden simple mode"*:
+  accessibility **and** full depth, neither a reduced version of the other (the Emacs model — the UI as a view over the
+  operations).
+- 📋 **Reproducible mods-as-code → verifiable multiplayer sync.** If a mod ships as the Lisp **recipe** (small,
+  readable, diffable) and compilation is **deterministic**, everyone running it regenerates **byte-identical** game
+  data — so a modded cohort stays in sync *with each other*, and a **hash of the regenerated streams becomes a
+  decidable "are we running identical data?" check** before a match (verify-don't-assert for multiplayer data; pairs
+  with **[diff-plus-assemble-at-install](docs/design/diff-plus-assemble-at-install.md)** — ship the recipe, assemble
+  locally). **Honest scope:** the guarantee is the *compiler's* deterministic build (already `-p:Deterministic=true`;
+  "reproducible across everyone's machines" is a property to **verify**, not assume); it does **not** make mods
+  online-safe against *vanilla* / official C&C:Online — modded streams diverge from retail and are not-online-safe
+  (0017/0030); and a service's own version/CRC matching must still *accept* custom data. OpenWrath can guarantee **data
+  identity across players**, not that a service **permits** it.
+
+**Discipline (all of the above):** power/depth tier, never the accessibility on-ramp; a **thin** layer over the CLI
+(invariant 3 — no re-derived format logic); correctness **by construction** (emit through the verified compiler /
+documented interfaces; the byte-exact gate remains the oracle). Relationship to the **Rust reimplementation** above:
+the layer targets the **CLI boundary**, so it rides whichever core is underneath (C# today, Rust later) unchanged.
+Community-mod discipline holds for the behavior pillar too — characterize the mechanism, reimplement clean, ship
+nothing of theirs (**[community-mods-as-frontier-reference](docs/design/community-mods-as-frontier-reference.md)**).
+
+## Interop with metaMod (the community Lua ecosystem) — cooperate, don't compete
+**[metaMod](https://github.com/MetaIdea/cnc3-metamod)** (MIT) is the community's incumbent framework: a **runtime
+SAGE-Lua gameplay layer** (shops, gamemodes, diplomacy, a `ModScripts` loader for external `.lua`) **plus** an **XML
+asset mod** (`MetaMod-KW/Data/Static.xml` — a standard `uri:ea.com:eala:asset` manifest + Weapon/Upgrade/structure XML
++ `.w3x` art). OpenWrath cooperates as an **upstream, authoring-time file producer** — it compiles data and generates
+script *text*; metaMod (or the engine's own Lua loader) owns the runtime. That division gives OpenWrath a clear
+value-add — **build + verify + ergonomics** — without duplicating metaMod's runtime. *Source-level recon
+(2026-12-19); a dated finding to follow — the wedges below are 📋 targets, not yet exercised.*
+
+**The boundary (the engine-RE / injection line, encoded so it can't blur):** OpenWrath only ever **reads documented
+formats/APIs and produces files, before the game runs.** Fine: compiling EA's XML asset format; generating `.lua`
+against the *published* SAGE command list (`_extras/ALL_SAGE_LUA_COMMANDS.txt`), `scriptevents.xml`, the SDK
+`Scripting.html`, and metaMod's published reference; linting against those; reading metaMod's MIT Lua *source* for its
+conventions (open code, not the closed engine). **Off-limits:** disassembling the game binary for undocumented calls or
+VM internals; and building / shipping / replicating any **loader, injector, hook, or binary patch** — metaMod's own
+loader (its `*ModInjection` names) is *its* mechanism; OpenWrath may depend on it being installed but never becomes the
+thing that loads into the engine. The oracle split holds: the **XML side is byte-exact**, the **Lua side is in-game
+acceptance (stated tier)** — never assert runtime behavior.
+
+- 📋 **Wedge 0 — compile the data half (byte-exact-gated; the most obviously-upstream step).** metaMod's `Data/*.xml`
+  + `Static.xml` is exactly the asset format OpenWrath already compiles. First decidable test: round-trip metaMod's
+  Data XML through the compiler and bucket per type — a native-Linux, byte-exact build of a real community mod's data
+  half (what WrathEd does lossily + Windows-only). No new format work; it exercises the existing gate on community XML.
+- 📋 **Wedge 1 — a `.lua` module bundler (the pain the community just voiced).** In a community thread (2026-12-10/19)
+  a modder asked for modular `.lua` with includes (like HLSL `#include`); the framework's author noted it works only
+  *outside* the `.big` and "complicates the mod install"; another modder's answer was *"just embrace the 30,000
+  lines."* A **build-time bundler** — author many small modular `.lua`, compile into the **one install-ready
+  `scripts.lua`** that ships inside the `.big` — resolves all three at once (modular authoring, clean single-file
+  install, no monolith). Pure text transform; no Lisp, no engine touch. Correctness anchor: faithful include-expansion
+  (parses + loads), in-game-equivalent to the sources (stated tier).
+- 📋 **Wedge 2 — a Lua linter (verify-don't-assert, for Lua).** Hand-authored scripts call hundreds of string-keyed
+  commands with **no checking** — a typo'd `ExecuteAction("CREAT_OBJECT")` or a wrong-arity call just **silently
+  no-ops in-game** (the laser-triad / forward-ref silent-failure class). Lint `.lua` against the published command
+  list + metaMod's reference: **command-name existence is reliable**; arg-level checks are limited (the list shows
+  `...` params, no types/counts). No Lisp, no engine RE; immediately useful.
+- 📋 **Wedge 3 — the Lisp DSL emits `script.*.lua` (the behavior pillar, on a real target).** Every metaMod script
+  repeats a `do / local ModScriptName / ModScripts["status"] / RegisterRepeatFunction / namespace-table / functions /
+  end` scaffold, with config as Lua tables — pure boilerplate over a string-keyed command vocabulary. A Lisp macro
+  layer collapses the scaffold and auto-derives builtins **from the command list itself** (the list is the spec); the
+  Wedge-2 linter then becomes correct-by-construction. Sits on top of the Wedge-1 bundler. See **Programmable modding
+  environment** above.
+
+**Sequencing:** Wedge 0 and the bundler are the cheapest, most-visible, Lisp-free wins (Wedge 0 only exercises the
+existing gate); the linter is next; the Lisp DSL lands last, on ground the first three have made solid. Each is gated
+by its own oracle (byte-exact for data; in-game acceptance for anything the engine runs). Decidable first steps before
+any build: compile metaMod's `Static.xml` on-box, and generate one trivial `script.*.lua` and confirm metaMod loads it
+in-game.
 
 ## Content pipeline
 - ✅ Mod pipeline utilities in `pytools/` (BIG4 archive, RefPack, stream/manifest inspect + splice).
