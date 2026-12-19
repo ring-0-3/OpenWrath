@@ -19,7 +19,9 @@ can.
 decompile an asset, recompile it, and assert the bytes are identical — and, stronger, compare our
 output against the bytes the game itself ships (`tools/roundtrip.sh --from-binary`). Correctness is
 therefore something anyone can *run and see*, not a claim to take on faith. "Trust me" is not part of
-the design.
+the design. That extends to the tool itself: it builds as a prebuilt, self-contained binary whose build
+is **reproducible** and whose network and file behavior is **published and re-runnable**
+(`docs/release/`) — so "run and see" covers the program, not only its output.
 
 **Faithful to the game's real data.** The goal is to reproduce exactly what the game loads. Where the
 shipped data does something the public authoring schema doesn't describe, we reproduce it faithfully
@@ -50,4 +52,7 @@ output taken on trust.
 ## Non-goals
 
 - Shipping game content or SDK assets. Bring your own legally-owned data.
-- A GUI-first workflow that hides capability. Great documentation over a locked-down "simple mode."
+- Capability hidden behind a locked-down "simple mode." Convenience layers — a Blender add-on, one-click
+  flows — are welcome, but only as **thin, transparent orchestration over the CLI**, never a replacement
+  that hides what it does. The depth stays reachable; the "easy" lives in docs, tutorials, and
+  decomposable wrappers layered on top.

@@ -4,7 +4,8 @@ A developer-facing CLI for making Kane's Wrath mods with the OpenWrath toolchain
 is a few commands, not tribal knowledge of where everything lives and which byte goes where.
 
 It's a thin, config-driven layer over the OpenWrath compiler/decompiler and the stream-surgery
-tools. It does not replace them; it drives them.
+tools. It does not replace them; it drives them — either the **prebuilt native engine** that ships in
+the self-contained release (no .NET needed) or a from-source build, resolved automatically.
 
 ## Principles
 
@@ -19,8 +20,11 @@ tools. It does not replace them; it drives them.
 ## Quickstart
 
 ```sh
+modkit/openwrath setup                 # one-command onboarding: locate/build the engine + init + fetch-sdk + manifests
 modkit/openwrath init                  # guided setup: detect + confirm bring-your-own paths + write config
+modkit/openwrath fetch-sdk             # fetch EA's official KW schema (pinned commit + baseline-verified) → `schema`
 modkit/openwrath show                  # print the resolved config and flag anything missing or moved
+modkit/openwrath ui-gallery            # extract the game's UI/menu art to a browsable HTML contact sheet
 modkit/openwrath trace <unit>          # walk a unit → weapons → projectiles → effects (what to mod)
 modkit/openwrath uses <asset>          # reverse refs: what REFERENCES this asset (spot shared templates)
 modkit/openwrath mod new <project>     # scaffold a mod project
@@ -39,7 +43,7 @@ modkit/openwrath mod revert <target>   # restore a target's big from the last op
 ### Edit a unit's texture / view a model in Blender
 
 ```sh
-modkit/openwrath blender install              # symlink the add-on into Blender (then enable it in Preferences)
+modkit/openwrath blender install              # install the add-on (auto-enabled + headless load-verified; no manual step)
 modkit/openwrath blender view <container>     # decode a shipped model + its textures and open it in Blender
 modkit/openwrath texture override <project> --record <R> --image skin.png
                                               # encode a format-matched DDS + author a <Texture><Payload> override
@@ -103,6 +107,11 @@ See `config.example.toml` for the full schema.
 - [x] `detect` / `show` — environment discovery + config (Flatpak, native, and **WSL** / Windows-side)
 - [x] `gen-stringhashes` — build the master StringHashes.xml from your own SDK (`-scd` compile + union merge).
 - [x] `extract-manifests` — extract + RefPack-decompress the base-stream manifests from your installed game.
+- [x] `fetch-sdk` — fetch EA's **official** Kanes Wrath schema from their public repo at a **pinned commit**, place
+      it, and **verify it against the baseline** (refuse on drift). `--with-xml` also pulls the authoring XML (`sdk`).
+- [x] `ui-gallery` — decompile the UI/menu image records to DDS + PNG + a scrollable `index.html` contact sheet
+      (the texture records round-trip byte-exact — `docs/findings/0022`/`0024`).
+- [x] `extract-stream` — one-command stream prep (bigextract + RefPack-decompress) for the round-trip gate.
 - [x] `mod bake` — compile a mod's XML overrides and apply them to a target stream (base game or an existing
       mod): assets already in the stream are **replaced** (splice), brand-new assets are **inserted**
       (append-only, existing assets stay byte-identical — see `docs/findings/0006`), then repack the big,
@@ -160,7 +169,12 @@ See `config.example.toml` for the full schema.
       (symlink the add-on), `blender model` / `view` (decode a model + its textures and open it). The add-on is a
       **thin front-end to the CLI** — no forked format logic. Imports geometry + skeleton + real textures; **exports**
       an *unmodified* model back **byte-exact** (gated by `tools/blender-roundtrip-gate.sh`), edited content stated-tier.
+      Editing reaches the game: mesh/texture edits (`0031`/`0034`), full skeleton editing —
+      transform/pose/rename/reparent/add/remove/reorder (`0040`–`0047`) — and new-mesh + new-GameObject authoring
+      (`0048`/`0049`/`0052`) are all proven in-game (stated-tier).
 - [ ] base-game-target guard — default to mod targets; require an explicit flag + warning to splice base-game
       streams (avoids C&C:Online / replay desync).
-- [ ] installable command — a `pipx`-installable `openwrath` that locates or fetches the compiler, so setup is
-      "install + init" rather than "clone + build".
+- ✅ **Prebuilt, self-contained release — DONE (v1.0.0).** A native engine that runs with **no .NET install**, plus
+      `openwrath setup`, so onboarding is "**download + setup**" rather than "clone + build". Reproducible build +
+      published, re-runnable security profile (`tools/build-release.sh` / `verify-release.sh` / `audit-runtime.sh`;
+      `docs/release/`). (A `pipx`-style installer on top remains a possible future convenience.)
